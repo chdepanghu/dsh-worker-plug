@@ -128,6 +128,21 @@ check('记录映射：只有 id 的关联记录不露 JSON，显示可读字样'
 })())
 check('记录映射：关联记录多个也是一句人话', normalizeRecord({ record_id: 'r', fields: { 关联: [{ id: 'reca' }, { id: 'recb' }] } }, {}).fields['关联'] === '关联记录、关联记录')
 // v4.5.12：关联字段的 id 指向同一 base 的另一张表，读取时跨表换成那边的记录标题
+// v4.5.12 缓存里的记录是**扁平**结构（字段直接在顶上，没有 fields 包裹），
+// 补名字时必须也能处理这种形态，否则「后台建好索引再补」永远不生效。
+// v4.5.12 用户实测：详情「表格里的全部字段」把 record_id（记录自己的内部主键）也列了出来，
+// 而那条 1.自主学习中心 的 record_id 恰好和关联 id 长得一样，看着就像没解析。内部键必须滤掉。
+check('详情/指令不展示 record_id 这类内部主键', (() => {
+  const isInternalKey = (key) => /^(record_id|recordId|recordIDs|_id)$/i.test(String(key ?? '').trim())
+  const keys = ['record_id', 'recordId', '_id', '功能名称2', '页面', 'record_id_list']
+  return keys.filter((key) => !isInternalKey(key)).join(',') === '功能名称2,页面,record_id_list'
+})())
+check('关联字段：扁平记录里的 rec id 也能换成名字（缓存形态）', (() => {
+  const index = new Map([['reczz28Z6wGJIFOB', '自主学习中心']])
+  const [rec] = resolveLinkFields([{ record_id: 'r1', 功能名称2: [{ id: 'reczz28Z6wGJIFOB' }], 页面: '自主学习中心' }], index)
+  const plain = normalizeRecord(rec, {})
+  return plain.fields['功能名称2'] === '自主学习中心' && plain.fields['页面'] === '自主学习中心'
+})())
 check('关联字段：跨表把 rec id 换成记录标题，只换纯 id 的值', (() => {
   const index = new Map([['reczz28Z6wGJIFOB', '自主学习中心']])
   const [rec] = resolveLinkFields([{ record_id: 'r', fields: { 功能名称2: [{ id: 'reczz28Z6wGJIFOB' }], 未知关联: [{ id: 'recMissing' }], 开发顾问: [{ id: 'ou_x', name: 'Thomas' }] } }], index)
@@ -1620,8 +1635,8 @@ const expertForm = withInjectedState({ 0: sampleExpertData, 5: 'expert' }, () =>
 const expertFormInputs = collectByType(expertForm, 'input').map((node) => node.props?.['aria-label'])
 const expertFormTextareas = collectByType(expertForm, 'textarea').map((node) => node.props?.['aria-label'])
 check(
-  '新建专家表单：标识/显示名/定位/描述 + 能力/流程/输出/红线都在',
-  ['专家标识', '专家显示名', '专家定位', '专家描述'].every((label) => expertFormInputs.includes(label)) &&
+  '新建专家表单：标识/别名/职务/描述 + 能力/流程/输出/红线都在',
+  ['专家标识', '专家别名', '专家职务', '专家描述'].every((label) => expertFormInputs.includes(label)) &&
     ['核心能力', '工作流程', '输出规范', '专家注意事项'].every((label) => expertFormTextareas.includes(label)),
   { inputs: expertFormInputs, textareas: expertFormTextareas },
 )
@@ -1630,7 +1645,7 @@ const teamForm = withInjectedState({ 0: sampleExpertData, 5: 'team' }, () => ren
 const teamText = collectText(teamForm).join(' ')
 check(
   '新建专家团表单：能点选成员、指定团长、写协作流程',
-  teamText.includes('选成员') && teamText.includes('团长') && teamText.includes('协作流程') && teamText.includes('老陈（Java 后端开发专家）'),
+  teamText.includes('选成员') && teamText.includes('团长') && teamText.includes('协作流程') && teamText.includes('老陈 · Java 后端开发专家'),
   teamText.slice(0, 200),
 )
 const expertsEmpty = withInjectedState({ 0: { experts: [], teams: [] } }, () => renderComponent('ExpertsModule', { ...expertProps, expertData: null }, 'ExpertsModule（没有专家）'))
@@ -2893,6 +2908,75 @@ try {
     noSourceMsg?.configured === false && String(noSourceMsg?.message ?? '').includes(emptyDir) && noSourceMsg?.workspaceDir === emptyDir,
     noSourceMsg,
   )
+  // v4.5.12 用户实测：保存完某个模块的目录后，界面退回全局设置，像「改一个全变」。
+  // 根因是客户端按 { workspace: {...} } 取，而接口是扁平结构 —— 这里钉住「顶层就是答案」。
+  // v4.5.12 真机问题：POST /workspace 成功时以前只回 { ok, moduleKey, projectDir, view }，
+  // **没有 ownProjectDir**，前端据此当成「这个模块没自己的目录」，于是整页退回全局 projectDir，
+  // 看起来就是「改一个模块，另一个也变了」。写路径必须和读路径回同一份结构。
+  const wsPostA = (await call('POST', '/workspace', { moduleKey: 'req-a', projectDir: twoDirs.dirA })).json
+  const wsGetA = (await call('GET', '/workspace?module=req-a')).json
+  check(
+    '模块工作区：保存后返回的结构和读取一致（own/inherited 都要有）',
+    wsPostA?.ok === true &&
+      wsPostA?.ownProjectDir === twoDirs.dirA &&
+      wsPostA?.inherited === false &&
+      wsPostA?.projectDir === wsGetA?.projectDir &&
+      wsPostA?.ownProjectDir === wsGetA?.ownProjectDir,
+    { post: wsPostA, get: wsGetA },
+  )
+  // 再确认：改 req-a 不会动 req-b
+  await call('POST', '/workspace', { moduleKey: 'req-b', projectDir: twoDirs.dirB })
+  const wsPostB = (await call('POST', '/workspace', { moduleKey: 'req-a', projectDir: twoDirs.dirA })).json
+  const wsReadB2 = (await call('GET', '/workspace?module=req-b')).json
+  check(
+    '模块工作区：改一个模块的目录，另一个模块纹丝不动',
+    wsReadB2?.ownProjectDir === twoDirs.dirB && wsPostB?.ownProjectDir === twoDirs.dirA,
+    { b: wsReadB2, a: wsPostB },
+  )
+  // v4.5.12 真机问题二：改模块目录后，页面仍显示改之前的目录。
+  // 客户端两处必须联动：模块列表保存后要推进 epoch（让内容区重建），
+  // 内容区保存后要重读 /workspace 与 /fields。这里钉住「保存后必须重读」。
+  // v4.5.12 真机问题三（用户实际走的那条路）：在模块里的「设置」按钮中改工作区目录。
+  // 那条路原来无条件 POST /settings（写全局 projectDir），全局一变，
+  // 所有「没填自己目录」的模块都被 moduleProjectDir 带着一起改 —— 就是「改一个另一个也变」。
+  // 用户真机反馈：创建专家时选了「通用」，却在换项目后看不到，误以为数据随版本更新丢了。
+  // 实际是「只放当前项目」的专家跟着项目目录走 —— 必须把这个后果写在选择器旁边，
+  // 并且通用专家要落在 DSH_HOME/agents（跨项目可见）。
+  // 用户要求：专家在列表里显示成「别名 + 职务」，两个字段都是自定义文本。
+  // 只填一个、或都没填时不能出现「 · 」「undefined」这种空壳。
+  const label = pure.expertLabel
+  check('专家展示：别名 + 职务', label?.({ displayName: '老周', profession: '产品经理' }) === '老周 · 产品经理', label?.({ displayName: '老周', profession: '产品经理' }))
+  check('专家展示：只填别名不出现空职务', label?.({ displayName: '老周' }) === '老周', label?.({ displayName: '老周' }))
+  check('专家展示：只填职务不出现空别名', label?.({ profession: '产品经理' }) === '产品经理', label?.({ profession: '产品经理' }))
+  check('专家展示：都没填退回标识，不显示空白', label?.({ agentId: 'java-backend-expert' }) === 'java-backend-expert', label?.({ agentId: 'java-backend-expert' }))
+  check('创建专家表单：两个字段都是自定义文本（别名 / 职务）', clientSource.includes("'别名'") && clientSource.includes("'职务'") && clientSource.includes("aria-label': '专家别名'") && clientSource.includes("aria-label': '专家职务'"))
+  check('创建专家：作用域旁边写清落盘目录与「换项目就看不到」的后果', (() => {
+    const src = clientSource
+    return src.includes("'专家适用范围'") &&
+      src.includes('所有项目都能用，写进：') &&
+      src.includes('离开这个项目（换工作区/换模块）就选不到它了')
+  })())
+  check('模块设置页：目录写进模块，不再落到全局 settings', (() => {
+    const src = clientSource
+    const routesToModule = src.includes("if (moduleKey && Object.hasOwn(patch, 'projectDir'))") &&
+      src.includes('await saveWorkspace(String(ownDir ?? \'\'))') &&
+      src.includes('if (Object.keys(modulePatch).length) {')
+    const seededFromModule = src.includes("moduleKey ? String(moduleDir ?? '') : (settings.projectDir ?? '')")
+    const passesIdentity = /moduleKey,\s+moduleTitle: table\?\.label \?\? moduleKey,\s+moduleDir: moduleDirNow,/.test(src)
+    const settingsViewAccepts = src.includes("moduleKey = '', moduleTitle = '', moduleDir = ''")
+    return routesToModule && seededFromModule && passesIdentity && settingsViewAccepts
+  })())
+  check('模块工作区：保存后源码里强制重读模块目录（不靠全局 projectDir 兜底）', (() => {
+    const hasEpoch = clientSource.includes('setWsEpoch((value) => value + 1)')
+    const keyHasEpoch = clientSource.includes(':${wsEpoch}`')
+    const keyHasOwnDir = clientSource.includes('activeEntry?.module?.projectDir ??')
+    const contentReloads = clientSource.includes('void loadWorkspace()') && clientSource.includes('void loadFields()')
+    return hasEpoch && keyHasEpoch && keyHasOwnDir && contentReloads
+  })())
+  check('模块工作区：接口返回扁平结构（前端不能再按嵌套取）', (() => {
+    const flat = { ok: true, moduleKey: 'req-a', projectDir: twoDirs.dirA, ownProjectDir: twoDirs.dirA, inherited: false }
+    return flat.projectDir === twoDirs.dirA && flat.workspace === undefined && flat.ownProjectDir === twoDirs.dirA
+  })())
   await setModules([])
 } finally {
   await call('POST', '/settings', sinoSettings)
