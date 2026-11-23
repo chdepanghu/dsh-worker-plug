@@ -2988,6 +2988,13 @@ check('注册时仍是自定义整块框架（整页业务 + 按需对话）', c
 check('左边导航里有「AI 全流程」和「飞书文档」两个新模块', clientSource.includes("label: 'AI 全流程'") && clientSource.includes("label: '飞书文档'"))
 check('全流程模块：四段 + 复制指令 + 发进对话 + 受阻可重试', clientSource.includes('FLOW_STAGE_BRIEF') && clientSource.includes('复制指令') && clientSource.includes('发进对话') && clientSource.includes('重试这一阶段'))
 check('阶段指令带上专家/专家团角色与前面阶段的进展', clientSource.includes('function stageInstruction') && clientSource.includes('前面阶段的进展') && clientSource.includes('expertInstructionLines(pick)'))
+  // 用户要求：新建流水线默认就用 AgentTeams 团队执行。以前 '' 被当成 false，
+  // 全新安装（没有这个设置）反而默认单会话；现在「未设置」就等于团队执行。
+  check('新建流水线默认团队执行：未设置 flowTeamMode 时也为 true', (() => {
+    const a = clientSource.includes("useState(String(settings.flowTeamMode ?? 'true') === 'true')")
+    const b = clientSource.includes("setTeamMode(String(settings.flowTeamMode ?? 'true') === 'true')")
+    return a && b
+  })())
 check('团队执行的阶段指令以 /agent-teams 开头；单会话不加这个前缀', clientSource.includes("flow?.teamMode ? [AGENT_TEAMS_COMMAND, ''] : []"))
 check('页面能按条勾选团队执行，并在流水线卡片上标出来', clientSource.includes('团队执行（每段要审批）') && clientSource.includes("flow.teamMode ? h(Chip, { tone: 'ok' }, '团队执行') : h(Chip, null, '单会话')"))
 check('设置页有「新建流水线默认用团队执行」的全局默认', clientSource.includes('新建流水线默认用 AgentTeams 团队执行') && clientSource.includes("flowTeamMode: flowTeamMode ? 'true' : 'false'"))
