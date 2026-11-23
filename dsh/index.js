@@ -1094,8 +1094,21 @@ async function buildOverview(config, settings, { fresh = false } = {}) {
     const table = moduleTable(module, { identity: config.identity })
     if (table?.baseToken && table.tableId && !tables.some((entry) => entry.tableId === table.tableId)) tables.push(table)
   }
+  // 总览只统计「现在还在的模块」用到的那几张表。
+  // 以前把项目里所有表源都算上：模块删掉了、表源还留在项目配置里，
+  // 总览就一直红着那一条 —— 用户的直觉是「模块都删了，总览不该再有它」。
+  // 没配过模块（view.modules 不是数组）时保持老行为：全列，免得首次打开一片空白。
+  const inUse = Array.isArray(view?.modules)
+    ? new Set(view.modules.flatMap((module) => {
+        const table = moduleTable(module, { identity: config.identity })
+        return [module.tableKey, table?.tableId, table?.key].filter(Boolean)
+      }))
+    : null
+  const visible = inUse
+    ? tables.filter((table) => inUse.has(table.key) || inUse.has(table.tableId) || inUse.has(table.baseToken))
+    : tables
   const out = []
-  for (const table of tables) {
+  for (const table of visible) {
     const payload = await fetchTableRecords(config, table, { fresh })
     if (!payload.ok) {
       out.push({ key: table.key, label: table.label, kind: table.kind, tableName: table.tableName, error: payload.error, detail: payload.detail })
@@ -2085,8 +2098,16 @@ async function readSkillFile(config, settings, target) {
     ...listing.items.map((item) => item.path),
     ...listing.docs.map((item) => item.path),
   ]
-  const hit = allowed.find((path) => resolve(path) === resolve(wanted))
-  if (!hit) return { ok: false, error: '该路径不在本工作台可读的技能/规范范围内' }
+  let hit = allowed.find((path) => resolve(path) === resolve(wanted))
+  if (!hit) {
+    // 专家也在这个面板里点开预览，但专家是 .md 角色定义文件，不在技能/规范清单里。
+    // 以前漏了这一步，点专家就报「不在可读范围内」。补上：只放行「专家库扫出来过的那几条路径」，
+    // 不按目录放行，免得变成任意文件读取。
+    const expertListing = await listExperts(config, settings).catch(() => null)
+    const expertPaths = (expertListing?.experts ?? []).map((expert) => expert.path).filter(Boolean)
+    hit = expertPaths.find((path) => resolve(String(path)) === resolve(wanted))
+    if (!hit) return { ok: false, error: '该路径不在本工作台可读的技能/规范/专家范围内' }
+  }
   const text = await readFile(hit, 'utf8').catch(() => null)
   if (text === null) return { ok: false, error: '文件读不到' }
   return { ok: true, path: hit, text }

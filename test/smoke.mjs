@@ -347,6 +347,19 @@ check('/skills 返回扫描范围与结果', skills.status === 200 && Array.isAr
 const outside = await call('GET', `/skill?path=${encodeURIComponent('C:\\Windows\\win.ini')}`)
 check('/skill 拒绝范围外路径', outside.status === 404)
 
+// 用户真机反馈：打开专家团点具体专家，预览 md 报「该路径不在本工作台可读的技能/规范范围内」。
+// 专家是 .md 角色定义，不在技能/规范清单里，得单独放行；但只能放行专家库扫到过的那几条路径。
+const expertListing = await call('GET', '/experts')
+const firstExpertPath = expertListing.json?.experts?.find((item) => item.path)?.path
+if (firstExpertPath) {
+  const preview = await call('GET', '/skill?path=' + encodeURIComponent(firstExpertPath))
+  check('专家文件能预览（不再是「不在可读范围内」）', preview.status === 200 && String(preview.json?.text ?? '').includes('---'), { path: firstExpertPath })
+}
+const sneaky = await call('GET', '/skill?path=' + encodeURIComponent(join(root, 'not-an-expert.md')))
+check('专家白名单不放大成任意文件读取', sneaky.status === 404)
+
+check('/skill 拒绝范围外路径', outside.status === 404)
+
 const unknown = await call('GET', '/nope')
 check('未知接口返回 404', unknown.status === 404)
 
@@ -2484,8 +2497,14 @@ check(
 )
 
 const overview = await call('GET', '/overview')
-check('/overview 汇总两张表', overview.status === 200 && Array.isArray(overview.json?.tables) && overview.json.tables.length === 2, overview.json?.tables?.map((table) => ({ key: table.key, total: table.total, error: table.error })))
 const withProgress = (overview.json?.tables ?? []).find((table) => table.progress)
+// 上一段把 modules 改成了只剩「我的需求池」一个模块，总览就该只出这一张表：
+// 模块删了、表源还留在项目配置里时，总览不该再挂着它。
+check(
+  '/overview 只汇总现存模块用到的表',
+  overview.status === 200 && Array.isArray(overview.json?.tables) && overview.json.tables.length === 1 && overview.json.tables[0].key === 'requirement:demo-project',
+  overview.json?.tables?.map((table) => ({ key: table.key, total: table.total, error: table.error })),
+)
 if (withProgress) {
   console.log(
     `       进度：${withProgress.label} 共 ${withProgress.progress.total} 条，按「${withProgress.progress.field}」分布 ${withProgress.progress.buckets.map((bucket) => `${bucket.value}:${bucket.count}`).join(' / ')}，完成 ${withProgress.progress.percent}%`,
@@ -2950,6 +2969,23 @@ try {
   check('专家展示：只填职务不出现空别名', label?.({ profession: '产品经理' }) === '产品经理', label?.({ profession: '产品经理' }))
   check('专家展示：都没填退回标识，不显示空白', label?.({ agentId: 'java-backend-expert' }) === 'java-backend-expert', label?.({ agentId: 'java-backend-expert' }))
   check('创建专家表单：两个字段都是自定义文本（别名 / 职务）', clientSource.includes("'别名'") && clientSource.includes("'职务'") && clientSource.includes("aria-label': '专家别名'") && clientSource.includes("aria-label': '专家职务'"))
+  // 用户实测：模块删掉了，总览那条还红着。根因有两层：
+  //  1) resolveModules 把「删空成 []」当成「没配置」，重新生成了一遍默认模块
+  //  2) buildOverview 统计的是项目里所有表源，不看模块还存不存在
+  const resolveMods = pure.resolveModules
+  check('删空模块后不会被重新生成（空数组是用户的决定，不是没配置）', (() => {
+    const tables = [{ key: 'requirement:a', label: 'A', kind: 'requirement' }]
+    return Array.isArray(resolveMods?.({ modules: [] }, tables)) && resolveMods({ modules: [] }, tables).length === 0
+  })())
+  check('从没配置过模块时才用表格生成默认模块', (() => {
+    const tables = [{ key: 'requirement:a', label: 'A', kind: 'requirement' }]
+    const got = resolveMods?.({}, tables)
+    return Array.isArray(got) && got.length === 1 && got[0].tableKey === 'requirement:a'
+  })())
+  check('总览只统计现存模块用到的表，删掉的模块不再出现', (() => {
+    const src = serverSource
+    return src.includes('const inUse = Array.isArray(view?.modules)') && src.includes('for (const table of visible)')
+  })())
   check('创建专家：作用域旁边写清落盘目录与「换项目就看不到」的后果', (() => {
     const src = clientSource
     return src.includes("'专家适用范围'") &&
