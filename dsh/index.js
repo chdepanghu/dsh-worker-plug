@@ -3403,7 +3403,24 @@ export function apply(ctx, config) {
         // 只改这一个模块自己的项目目录；全局项目设置一格都不动。
         const patch = view.modules.map((item, position) => (position === index ? { ...item, projectDir: raw } : { ...item }))
         const saved = await writeView(config, { modules: patch })
-        return sendJson(res, 200, { ok: true, moduleKey, projectDir: raw || String(settings.projectDir ?? ''), view: saved })
+        // v4.5.12 修：以前写成功也返回 { ok, moduleKey, projectDir, view }，**没有 ownProjectDir**，
+        // 和 GET /workspace 的结构不一致。前端拿到后就当成「这个模块没有自己的目录」，
+        // 于是一路退回全局 settings.projectDir —— 表现成「改一个模块，另一个也跟着变」。
+        // 现在 POST 也回同一份扁平结构（own/inherited/...），前端两边能用同一套字段。
+        const savedModule = saved.modules[index] ?? { ...view.modules[index], projectDir: raw }
+        const effective = moduleProjectDir(settings, savedModule)
+        return sendJson(res, 200, {
+          ok: true,
+          moduleKey,
+          found: true,
+          projectDir: effective,
+          ownProjectDir: String(savedModule?.projectDir ?? ''),
+          inherited: !String(savedModule?.projectDir ?? '').trim(),
+          hasSource: Boolean(await sourceHasTable(effective, { ...view, modules: patch })),
+          tableCount: (await listTables(config, { ...settings, projectDir: effective }, { ...view, modules: patch })).tables.length,
+          moduleSource: (() => { const tb = moduleTable(savedModule, { identity: config.identity }); return tb ? { tableId: tb.tableId, baseToken: tb.baseToken, label: tb.label, identity: tb.identity, readOnly: tb.readOnly } : null })(),
+          view: saved,
+        })
       }
 
       // 模块级数据源：每个模块自己记一个链接（存 view.json 的模块上），改了只影响这一个模块。
