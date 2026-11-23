@@ -683,9 +683,51 @@ const recordCache = new Map()
 let composerSession = { id: '', at: 0 }
 /** 界面自检上报的最后一帧（内存里，用于排障；不落盘、无凭证）。 */
 let uiMetrics = null
-const RECORD_CACHE_MS = 60_000
+// 内存里存多久：切来切去、来回翻模块都吃这一份，基本不该再碰网络
+const RECORD_CACHE_MS = 20 * 60_000
+// 重启之后也别重拉：磁盘缓存留 7 天，只由「刷新」按钮或超过时限触发重读
+const RECORD_DISK_CACHE_MS = 7 * 24 * 60 * 60_000
+// 同一个 key 的读取正在跑：后来的直接等它，不再并发起第二遍 lark-cli
+const inflightReads = new Map()
+// 一个 base 的所有表（用来解析关联字段外键）与解析好的关联索引
+const tableListCache = new Map()
+const linkIndexCache = new Map()
+const linkIndexInflight = new Map()
+// 解析不出名字时的占位文案：这些不能当标题进索引
+const PLACEHOLDER_TEXTS = new Set(['关联记录', '[关联记录]', '[附件]'])
+const TABLE_LIST_CACHE_MS = 6 * 60 * 60_000
+const LINK_INDEX_CACHE_MS = 30 * 60_000
 
 /** 读一张表的原始记录（60 秒内存缓存，可 fresh 强制刷新）。 */
+/** 缓存键：同一张表 + 同样的读取参数才算同一次。 */
+function recordCacheId(config, table, limit) {
+  return JSON.stringify([config.root, table.configPath, table.key, table.baseToken, table.tableId, table.viewId, table.identity, limit, table.maxRecords, table.sino && table.filter])
+}
+
+/** 磁盘缓存文件：一次读表的结果按缓存键落一个文件，重启后可复用。 */
+function diskCacheFile(config, cacheId) {
+  const stamp = createHash('sha1').update(cacheId).digest('hex').slice(0, 20)
+  return join(config.root, 'cache', 'records', `${stamp}.json`)
+}
+
+async function readDiskCache(config, cacheId) {
+  const text = await readFile(diskCacheFile(config, cacheId), 'utf8').catch(() => null)
+  if (!text) return null
+  try {
+    const saved = JSON.parse(text)
+    if (!saved?.payload || !Array.isArray(saved.payload.records)) return null
+    if (Date.now() - Number(saved.at ?? 0) > RECORD_DISK_CACHE_MS) return null
+    return { at: Number(saved.at ?? 0), payload: saved.payload }
+  } catch {
+    return null
+  }
+}
+
+async function writeDiskCache(config, cacheId, entry) {
+  const file = diskCacheFile(config, cacheId)
+  await mkdir(dirname(file), { recursive: true }).catch(() => {})
+  await writeFile(file, JSON.stringify({ at: entry.at, payload: entry.payload }), 'utf8').catch(() => {})
+}
 /**
  * lark-cli 的 `--output` 只认三个根：当前工作目录、账号临时目录、home 下的 files。
  * 写到 DSH 数据目录会被判为 "unsafe output path"（退出码 2），所以这里统一落临时目录，
@@ -765,6 +807,103 @@ async function readRecordsWithFallback({ wrapper, common, outFile, limit = 2000,
   }
 }
 
+/** 表清单（一个 base 里的所有表）缓存：索引构建和「有哪些表」都不用每次问飞书。 */
+async function listBaseTables(config, table) {
+  const key = `${table.baseToken}|${table.identity}`
+  const hit = tableListCache.get(key)
+  if (hit && Date.now() - hit.at < TABLE_LIST_CACHE_MS) return hit.tables
+  const larkCli = await resolveLarkCli(config.larkCli)
+  const wrapper = shellWrapper(larkCli)
+  const list = await runLark(wrapper, ['base', '+table-list', '--base-token', table.baseToken, '--as', table.identity])
+  const rawText = String(list.stdout || '').trim()
+  let parsed = []
+  try {
+    parsed = rawText ? [JSON.parse(rawText)] : []
+  } catch {
+    parsed = parseLarkRecords(rawText)
+  }
+  const collect = (node, out = []) => {
+    if (Array.isArray(node)) {
+      for (const entry of node) collect(entry, out)
+      return out
+    }
+    if (node && typeof node === 'object') {
+      if (typeof node.id === 'string' && node.id.startsWith('tbl')) out.push(node)
+      for (const value of Object.values(node)) collect(value, out)
+    }
+    return out
+  }
+  const tables = [...new Map(collect(parsed).map((entry) => [String(entry.id), entry])).keys()]
+  if (tables.length) tableListCache.set(key, { at: Date.now(), tables })
+  return tables
+}
+
+/** 关联索引的磁盘副本：进程重启后不用重建。 */
+function linkIndexFile(config, table) {
+  const stamp = createHash('sha1').update(`${table.baseToken}|${table.identity}`).digest('hex').slice(0, 20)
+  return join(config.root, 'cache', 'link-index', `${stamp}.json`)
+}
+
+/** 先内存、再磁盘；都没有返回 null（调用方随后会后台预热）。 */
+async function readLinkIndexCache(config, table) {
+  const key = `${table.baseToken}|${table.identity}`
+  const hit = linkIndexCache.get(key)
+  if (hit && Date.now() - hit.at < LINK_INDEX_CACHE_MS) return hit.index
+  const text = await readFile(linkIndexFile(config, table), 'utf8').catch(() => null)
+  if (!text) return null
+  try {
+    const saved = JSON.parse(text)
+    if (!Array.isArray(saved?.entries) || Date.now() - Number(saved.at ?? 0) > LINK_INDEX_CACHE_MS) return null
+    const index = new Map(saved.entries)
+    linkIndexCache.set(key, { at: Number(saved.at ?? 0), index })
+    return index
+  } catch {
+    return null
+  }
+}
+
+async function writeLinkIndexCache(config, table, index) {
+  const key = `${table.baseToken}|${table.identity}`
+  const at = Date.now()
+  linkIndexCache.set(key, { at, index })
+  const file = linkIndexFile(config, table)
+  await mkdir(dirname(file), { recursive: true }).catch(() => {})
+  await writeFile(file, JSON.stringify({ at, entries: [...index.entries()] }), 'utf8').catch(() => {})
+}
+
+/**
+ * 后台把关联索引建好，不阻塞当前这次读取；建好后把「已缓存但还没换名字」
+ * 的记录表重新解析一遍，下次打开就是名字。
+ */
+function warmLinkIndex(config, table) {
+  const key = `${table.baseToken}|${table.identity}`
+  if (linkIndexInflight.has(key)) return linkIndexInflight.get(key)
+  const task = (async () => {
+    const index = await buildRecordIndex(config, table).catch(() => null)
+    if (index && index.size) {
+      await writeLinkIndexCache(config, table, index)
+      refreshCachedRecords(config, table, index)
+    }
+    return index
+  })().finally(() => linkIndexInflight.delete(key))
+  linkIndexInflight.set(key, task)
+  return task
+}
+
+/** 索引建好后，把内存里那些还没换名字的缓存直接补成名字，避免下次又显示占位。 */
+function refreshCachedRecords(config, table, index) {
+  for (const [cacheId, entry] of recordCache) {
+    if (!cacheId.includes(JSON.stringify(table.baseToken))) continue
+    const payload = entry?.payload
+    if (!payload?.ok || !Array.isArray(payload.records)) continue
+    if (!payload.records.some((record) => hasLinkIdOnly(record))) continue
+    const updated = { ...payload, records: resolveLinkFields(payload.records, index), at: Date.now() }
+    // 只有真的换出了名字才回写；还是占位就等下一轮，别把「关联记录」写进缓存
+    if (updated.records.some((record) => hasLinkIdOnly(record))) continue
+    recordCache.set(cacheId, { at: Date.now(), payload: updated })
+    writeDiskCache(config, cacheId, { at: Date.now(), payload: updated }).catch(() => {})
+  }
+}
 /** 这条记录里是否还有「只有 id、没有名字」的关联字段值。 */
 function hasLinkIdOnly(record) {
   const fields = record?.fields && typeof record.fields === 'object' ? record.fields : record ?? {}
@@ -779,38 +918,62 @@ function hasLinkIdOnly(record) {
   })
 }
 async function fetchTableRecords(config, table, { fresh = false, limit = 2000 } = {}) {
-  const cacheId = JSON.stringify([config.root, table.configPath, table.key, table.baseToken, table.tableId, table.viewId, table.identity, limit, table.maxRecords, table.sino && table.filter])
+  const cacheId = recordCacheId(config, table, limit)
   const hit = recordCache.get(cacheId)
   if (!fresh && hit && Date.now() - hit.at < RECORD_CACHE_MS) return hit.payload
+  // 同一张表正在读：共用这一次，别再并发重复调 lark-cli
+  const running = inflightReads.get(cacheId)
+  if (running) return running
+  const task = readTableRecords(config, table, { fresh, limit, cacheId }).finally(() => inflightReads.delete(cacheId))
+  inflightReads.set(cacheId, task)
+  return task
+}
+
+/** 只由 fetchTableRecords 调用（带缓存与并发合并）。 */
+async function readTableRecords(config, table, { fresh, limit, cacheId }) {
+  if (!fresh) {
+    // 进程重启过也不用重拉：磁盘上那份还能用
+    const onDisk = await readDiskCache(config, cacheId)
+    if (onDisk) {
+      recordCache.set(cacheId, onDisk)
+      return onDisk.payload
+    }
+  }
   const larkCli = await resolveLarkCli(config.larkCli)
   const wrapper = shellWrapper(larkCli)
   const common = ['base', '+record-list', '--base-token', table.baseToken, '--table-id', table.tableId, '--as', table.identity]
   if (table.viewId) common.push('--view-id', table.viewId)
-  const read = await readRecordsWithFallback({
-    wrapper,
-    common,
-    outFile: larkOutputFile(table.tableId, 'records'),
-    limit: Math.min(limit, table.maxRecords ?? limit),
-    command: `lark-cli base +record-list --base-token ${table.baseToken} --table-id ${table.tableId} --as ${table.identity} --format ndjson`,
-    matrixReader: (stdout) => matrixToRecords(wrapper, table, stdout),
-  })
+  // 临时文件在 finally 里再清一次：读的过程中如果进程被打断（重启/崩溃），
+  // readRecordsWithFallback 内部的清理跑不到，临时目录就会留下 ndjson。
+  const outFile = larkOutputFile(table.tableId, 'records')
+  let read
+  try {
+    read = await readRecordsWithFallback({
+      wrapper,
+      common,
+      outFile,
+      limit: Math.min(limit, table.maxRecords ?? limit),
+      command: `lark-cli base +record-list --base-token ${table.baseToken} --table-id ${table.tableId} --as ${table.identity} --format ndjson`,
+      matrixReader: (stdout) => matrixToRecords(wrapper, table, stdout),
+    })
+  } finally {
+    await cleanupLarkOutput(outFile)
+  }
   if (read.failure) {
     return { ok: false, records: [], error: read.failure.error, detail: read.failure.detail, command: read.failure.command }
   }
-  // 关联字段只有 id：跨表把它们换成记录标题（每张表各自受 60 秒缓存保护，不会每次全量拉）
   let records = filterSinoRecords(read.records, table)
+  // 关联字段只有 id：先用已有的索引（内存/磁盘）立刻换名字，
+  // 需要现建索引时**放到后台**，这次先把「关联记录」占位显示出来，不让页面干等。
   if (records.some((record) => hasLinkIdOnly(record))) {
-    // 超时兜底：建索引最多等 6 秒，宁可这次先显示「关联记录」，也不让详情卡住
-    const index = await Promise.race([
-      buildRecordIndex(config, table).catch(() => null),
-      new Promise((resolveTimeout) => setTimeout(() => resolveTimeout(null), 6000)),
-    ]).catch(() => null)
-    if (index && index.size) records = resolveLinkFields(records, index)
+    const known = await readLinkIndexCache(config, table)
+    if (known?.size) records = resolveLinkFields(records, known)
+    else warmLinkIndex(config, table)
   }
   const payload = { ok: true, records, fetchMode: read.fetchMode, warning: read.warning, ndjsonError: read.ndjsonError, at: Date.now() }
-  // 关联 id 没解析出名字时不要缓存全局结果：可能只是这次超时，下次得再试
-  const pendingLink = records.some((record) => hasLinkIdOnly(record))
-  if (!pendingLink) recordCache.set(cacheId, { at: Date.now(), payload })
+  // 关联 id 还没解析出名字时照样缓存（先保证打开快），后台建好索引后再补一份解析后的
+  recordCache.set(cacheId, { at: Date.now(), payload })
+  await writeDiskCache(config, cacheId, { at: Date.now(), payload })
   return payload
 }
 
@@ -821,31 +984,7 @@ async function fetchTableRecords(config, table, { fresh = false, limit = 2000 } 
  * 再把关联字段里的 id 换成那张表里那条记录的主标题。
  */
 async function buildRecordIndex(config, table) {
-  const larkCli = await resolveLarkCli(config.larkCli)
-  const wrapper = shellWrapper(larkCli)
-  // 表清单：table-list 不支持 --output，只能读 stdout（成功时是一段 JSON）
-  const list = await runLark(wrapper, ['base', '+table-list', '--base-token', table.baseToken, '--as', table.identity])
-  const rawText = String(list.stdout || '').trim()
-  let parsed = []
-  try {
-    parsed = rawText ? [JSON.parse(rawText)] : []
-  } catch {
-    parsed = parseLarkRecords(rawText)
-  }
-  // 结构可能是 {data:{tables:[...]}}、{tables:[...]}，或者裸数组
-  const collect = (node, out = []) => {
-    if (Array.isArray(node)) {
-      for (const entry of node) collect(entry, out)
-      return out
-    }
-    if (node && typeof node === 'object') {
-      if (typeof node.id === 'string' && node.id.startsWith('tbl')) out.push(node)
-      for (const value of Object.values(node)) collect(value, out)
-    }
-    return out
-  }
-  const tables = collect(parsed)
-  const candidates = [...new Set(tables.map((entry) => String(entry?.id ?? '')).filter(Boolean))]
+  const candidates = (await listBaseTables(config, table)).filter(Boolean)
   const index = new Map()
   for (const tableId of candidates) {
     const scoped = { ...table, tableId, viewId: '', sino: false, filter: null }
@@ -857,7 +996,8 @@ async function buildRecordIndex(config, table) {
       // 主标题取「第一个像名字的列」：优先含 名称/页面/标题/需求 的列，其次第一列非空短文本
       const named = names.find((name) => /名称|页面|标题|需求|任务|功能/.test(name) && toPlain(fields[name]))
       const title = toPlain(fields[named]) || names.map((name) => toPlain(fields[name])).find((text) => text && text.length <= 80) || ''
-      if (title) index.set(String(record.record_id ?? record.recordId ?? ''), title)
+      // 「关联记录」是没解析出来的占位，不能当标题写进索引（否则会自我污染）
+      if (title && !PLACEHOLDER_TEXTS.has(title)) index.set(String(record.record_id ?? record.recordId ?? ''), title)
     }
   }
   return index
@@ -873,12 +1013,18 @@ export function resolveLinkFields(records, index) {
     if (id.startsWith('rec') && index.has(id) && Object.keys(value).length <= 3) return { id, display_name: index.get(id) }
     return value
   }
+  // 记录有两种形态：lark-cli 原始的扁平结构（字段直接在顶上），以及归一过的 { fields }。
+  // 缓存里的记录是扁平的那种，所以两种都要能换，否则「补名字」永远不生效。
   return records.map((record) => {
-    const fields = record?.fields
-    if (!fields || typeof fields !== 'object') return record
-    const next = {}
-    for (const [name, value] of Object.entries(fields)) next[name] = swap(value)
-    return { ...record, fields: next }
+    if (!record || typeof record !== 'object') return record
+    if (record.fields && typeof record.fields === 'object') {
+      const next = {}
+      for (const [name, value] of Object.entries(record.fields)) next[name] = swap(value)
+      return { ...record, fields: next }
+    }
+    const flat = {}
+    for (const [name, value] of Object.entries(record)) flat[name] = swap(value)
+    return flat
   })
 }
 function filterSinoRecords(records, source) {
