@@ -10,8 +10,9 @@
  */
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { readdirSync, statSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { readFileSync } from 'node:fs'
 
 // 先隔离工作台的落盘根：ESM 导入会被提升，环境变量必须在 import 之前设好。
@@ -21,13 +22,94 @@ import { readFileSync } from 'node:fs'
 // 改掉之后它会连登录态都找不到，真实表的用例会整片失败。
 const sandboxRoot = await mkdtemp(join(tmpdir(), 'rdw-sandbox-'))
 const sandboxDshHome = join(sandboxRoot, 'dsh-home')
+
+/**
+ * 真实用户目录快照：用于 L-08 的「跑前/跑后零变化」实证。
+ *
+ * 为什么必须在**环境隔离之前**、以及在进程开头就采：
+ *   只断言 `process.env.WORKBENCH_AGENTS_HOME === 某个临时目录` 是**自我循环**——
+ *   那个值是测试自己设的、也是测试自己算的，实现怎么写都会过。
+ *   真正要证的是「真实磁盘没被动过」，只能靠**跑前跑后各采一次真实目录**来比。
+ *
+ * 采到的字段故意包含 size 与 mtimeMs：只比文件名会漏掉「改了内容」。
+ */
+function snapshotDir(dir) {
+  const out = new Map()
+  const walk = (base) => {
+    let entries = []
+    try {
+      entries = readdirSync(base, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(base, entry.name)
+      const rel = full.slice(dir.length + 1)
+      if (entry.isDirectory()) {
+        out.set(`${rel}/`, { type: 'dir' })
+        walk(full)
+      } else {
+        try {
+          const st = statSync(full)
+          out.set(rel, { type: 'file', size: st.size, mtimeMs: st.mtimeMs })
+        } catch {
+          out.set(rel, { type: 'file', size: -1, mtimeMs: -1 })
+        }
+      }
+    }
+  }
+  walk(dir)
+  return out
+}
+
+/** 比对两份快照，返回差异明细（空数组 = 零变化）。 */
+function diffSnapshots(before, after) {
+  const diffs = []
+  for (const [key, value] of before) {
+    if (!after.has(key)) diffs.push({ kind: 'removed', path: key })
+    else {
+      const now = after.get(key)
+      if (now.type !== value.type) diffs.push({ kind: 'type-changed', path: key })
+      else if (value.type === 'file' && (now.size !== value.size || now.mtimeMs !== value.mtimeMs)) {
+        diffs.push({ kind: 'modified', path: key, sizeBefore: value.size, sizeAfter: now.size })
+      }
+    }
+  }
+  for (const key of after.keys()) if (!before.has(key)) diffs.push({ kind: 'added', path: key })
+  return diffs
+}
+
+// 真实工作台根（config.root）：Windows 上是 %USERPROFILE%\.dsh\requirement-dev-workbench。
+// 允许用 RDW_REAL_WORKBENCH_HOME 覆盖，便于在别的机器上跑同一套取证。
+//
+// ⚠️ D-69：一旦设了这个变量，「真实目录」就被重定向了——保护用例会退化成**自我循环**
+// （守的还是你指定的那个目录，而不是用户真机目录）。所以设了必须**显式告警**，不能静默通过。
+const realWorkbenchHomeOverride = String(process.env.RDW_REAL_WORKBENCH_HOME ?? '').trim()
+const realWorkbenchHomeDefault = join(homedir(), '.dsh', 'requirement-dev-workbench')
+const realWorkbenchHome = realWorkbenchHomeOverride || realWorkbenchHomeDefault
+// 只有「真的指到了别的目录」才算重定向；显式设成与默认值相同不算
+const realWorkbenchHomeRedirected =
+  Boolean(realWorkbenchHomeOverride) && resolve(realWorkbenchHomeOverride) !== resolve(realWorkbenchHomeDefault)
+const realDshAgents = join(homedir(), '.dsh', 'agents')
+const realSnapshotBefore = {
+  workbench: snapshotDir(realWorkbenchHome),
+  agents: snapshotDir(realDshAgents),
+}
+
+// 工作台本地角色根（local 档）也隔离到临时目录。
+// 必须在这里设、而不是等到 [16] 段才设：`apply()` 之后 [1]~[15] 就会大量调用 /experts、/skills，
+// 那时若 WORKBENCH_AGENTS_HOME 还没设，local 根会落到真实 <config.root>。
+// 目前那些用例只读不建、且没有一条 scope=local 的写入，所以尚未造成泄漏；
+// 但那是「碰巧安全」，不是设计保证——把隔离提前到位，后续新增用例才不会踩到真机目录。
+const sandboxWorkbenchHome = join(sandboxRoot, 'workbench-local')
+process.env.WORKBENCH_AGENTS_HOME = sandboxWorkbenchHome
 process.env.DSH_HOME = sandboxDshHome
 delete process.env.DSH_AGENTS_HOME
 delete process.env.DSH_CLAUDE_HOME
 delete process.env.DSH_CODEX_HOME
 delete process.env.DSH_GEMINI_HOME
 
-const { FLOW_EVIDENCE_KINDS, FLOW_STAGES, FLOW_STATUS, apply, alignMatrixColumns, buildBatchUpdatePayload, cellValueFor, checkAcceptanceCriteria, flowEvidenceStats, flowPercent, flowStageName, foldFlows, foldRuns, listTables, matrixShape, normalizeRecord, parseBaseInput, parseChangelog, parseDocInput, parseDocPayload, parseJsonLoose, parseLarkRecords, recordsFromMatrix, renderExpertMarkdown, renderSkillMarkdown, resolveLinkFields, runTaskKey, slugifySkillName } = await import('../dsh/index.js')
+const { CONVENTION_LABEL, FLOW_EVIDENCE_KINDS, FLOW_STAGES, FLOW_STATUS, apply, alignMatrixColumns, buildBatchUpdatePayload, cellValueFor, checkAcceptanceCriteria, conventionFilterValues, flowEvidenceStats, flowPercent, flowStageName, foldFlows, foldRuns, listTables, matrixShape, normalizeRecord, parseBaseInput, parseChangelog, parseDocInput, parseDocPayload, parseJsonLoose, parseLarkRecords, recordsFromMatrix, renderExpertMarkdown, renderSkillMarkdown, resolveLinkFields, runTaskKey, slugifySkillName } = await import('../dsh/index.js')
 
 // 真实飞书表信息不写进仓库：优先读环境变量，其次读本机私有配置 test/smoke.local.json（已在 .gitignore 里）。
 // 都没有时用占位值 —— 真实网络相关的检查会降级为 WARN，不会判失败。
@@ -214,6 +296,9 @@ check('值矩阵：字段名数不匹配就不产出记录', recordsFromMatrix([
 
 console.log('\n[2] HTTP 层（真实 handler）')
 const root = await mkdtemp(join(tmpdir(), 'rdw-smoke-'))
+// 沙箱 config.root 的跑前基线：必须在任何用例跑之前采，
+// 且**必须早于收尾的 rm(root)** —— 否则断言看到的目录早被删了，永远「零变化」（D-68）。
+const sandboxRootSnapshotBefore = snapshotDir(root)
 const routes = []
 // 宿主 llm 服务的桩：/ai/create（页面里直接创建）靠它拿结构化草稿。llmReplyText 由用例改写。
 let llmReplyText = ''
@@ -1412,7 +1497,7 @@ console.log('\n[6d] 技能与规范：按来源/目录筛选 + 新建 Harness �
 
 const sampleSkillsData = {
   roots: [
-    { scope: 'harness', convention: '', label: 'DeepSeek Harness · 通用技能', path: 'C:\\h\\skills', exists: true },
+    { scope: 'harness', convention: 'dsh', label: 'DeepSeek Harness · 通用技能', path: 'C:\\h\\skills', exists: true },
     { scope: 'global', convention: '.claude', label: '全局 skill · .claude', path: 'C:\\u\\.claude\\skills', exists: true },
     { scope: 'global', convention: '.codex', label: '全局 skill · .codex', path: 'C:\\u\\.codex\\skills', exists: true },
     { scope: 'project', convention: '.claude', label: '项目 skill · .claude', path: 'D:\\p\\.claude\\skills', exists: true },
@@ -1425,6 +1510,10 @@ const sampleSkillsData = {
     { kind: 'agent', scope: 'project', convention: '.codex', group: '项目 skill · .codex · 角色/规范', id: 'p2', name: 'java-developer', dirName: 'java-developer', description: 'Java 开发角色', path: 'D:\\p\\.codex\\agents\\java-developer.md' },
   ],
   docs: [{ id: 'doc:03-coding', name: '03-coding', path: 'D:\\p\\doc\\standards\\03-coding.md' }],
+  // 服务端下发（dsh/index.js 的 conventionFilterValues / CONVENTION_LABEL）。
+  // D-67 之后 harness=custom 不再是空串，筛选器能选到它们——这里的夹具跟着改成显式值。
+  conventions: ['workbench', 'dsh', '.claude', '.codex', 'custom'],
+  conventionLabels: { workbench: '工作台本地', dsh: 'DeepSeek Harness 通用', custom: '自定义目录', '.claude': '.claude（Claude）', '.codex': '.codex（Codex）' },
   projectDir: 'D:\\workspace\\demo-project',
   harnessSkillDir: 'C:\\Users\\demo\\AppData\\Roaming\\dsh-desktop\\harness\\skills',
   summary: [
@@ -3304,7 +3393,331 @@ check(
 const [pkgMajor, pkgMinor] = String(pkgJson.version).split('.').map((part) => Number(part))
 check('版本号已升到带标准模板的版本（>= 4.5.0）', pkgMajor > 4 || (pkgMajor === 4 && pkgMinor >= 5), pkgJson.version)
 
+/* ---------------------------------- [16] 角色三级加载优先级（local → 项目 → 全局） */
+
+console.log('\n[16] 角色三级加载优先级（local → 项目 → 全局）')
+
+// local 根已在文件头统一隔离到 sandboxWorkbenchHome（见开头环境隔离段），这里复用。
+// L-08 会在段尾断言它确实指向临时目录，而不是真实 <config.root>。
+const localHome = sandboxWorkbenchHome
+const savedLocalHome = process.env.WORKBENCH_AGENTS_HOME
+// 供「所有断言跑完之后」统一清理的探针文件路径（见 L-08 阶段三末尾）
+let probeToCleanup = ''
+
+/** 写一个角色 md。 */
+async function writeRole(file, { name, description, tag }) {
+  await mkdir(join(file, '..'), { recursive: true })
+  await writeFile(file, `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${tag}\n`, 'utf8')
+}
+
+try {
+  const clashProject = join(projectDir, '.claude', 'agents')
+  const clashHarness = join(sandboxDshHome, 'agents')
+  const clashLocal = join(localHome, 'agents')
+
+  /* L-07：目录不存在时只开面板，不得造任何目录 */
+  {
+    const before = { local: await readFile(join(localHome, 'agents')).catch(() => null) }
+    await call('GET', '/experts')
+    await call('GET', '/skills')
+    const madeAgents = await readdir(join(localHome, 'agents')).catch(() => null)
+    const madeSkills = await readdir(join(localHome, 'skills')).catch(() => null)
+    check(
+      'L-07 只打开面板不创建任何目录（扫描只读不建）',
+      madeAgents === null && madeSkills === null && before.local === null,
+      { madeAgents, madeSkills },
+    )
+  }
+
+  /* L-01：local 与 project 同名 → local 胜，project 进 shadowed */
+  await writeRole(join(clashLocal, 'clash-role.md'), { name: 'clash-role', description: '本地版本', tag: 'LOCAL-BODY' })
+  await writeRole(join(clashProject, 'clash-role.md'), { name: 'clash-role', description: '项目版本', tag: 'PROJECT-BODY' })
+  {
+    const listing = await call('GET', '/experts')
+    const hits = (listing.json?.experts ?? []).filter((entry) => entry.agentId === 'clash-role')
+    check(
+      'L-01 local 与 project 同名 → 只列一条且 scope=local/priority=30',
+      hits.length === 1 && hits[0].scope === 'local' && hits[0].priority === 30,
+      hits.map((entry) => ({ scope: entry.scope, priority: entry.priority })),
+    )
+    check(
+      'L-01 被覆盖的项目那份进 shadowed（带路径与来源）',
+      (hits[0]?.shadowed ?? []).length === 1 &&
+        hits[0].shadowed[0].scope === 'project' &&
+        hits[0].shadowed[0].path === join(clashProject, 'clash-role.md') &&
+        Boolean(hits[0].shadowed[0].label),
+      hits[0]?.shadowed,
+    )
+    check('L-01 向后兼容：alsoIn 仍然保留被覆盖的路径', (hits[0]?.alsoIn ?? []).includes(join(clashProject, 'clash-role.md')), hits[0]?.alsoIn)
+    // 补1：local 档的 convention 必须是有值的 'workbench'，不能是空串——
+    // 空串会让「按 convention 判档位」在 local 上无值可比，shadowed 里也是空串。
+    check('L-01 local 档 convention 为 workbench（不是空串）', hits[0]?.convention === 'workbench', { convention: hits[0]?.convention })
+    // 补2：local 用独立 order 段（-100），不靠 push 顺序碰巧排第一
+    check('L-01 local 档用独立 order 段（-100），不是碰巧的 0', hits[0]?.order === -100, { order: hits[0]?.order })
+    check('L-01 覆盖关系由 priority 决定（30 压过 20），order 不参与跨档比较', hits[0]?.priority === 30 && hits[0]?.shadowed?.[0]?.priority === 20, {
+      winnerPriority: hits[0]?.priority, loserPriority: hits[0]?.shadowed?.[0]?.priority,
+    })
+  }
+
+  /* L-02：三层同名 → 只显示 local，shadowed.length === 2 */
+  await writeRole(join(clashHarness, 'clash-role.md'), { name: 'clash-role', description: '通用版本', tag: 'HARNESS-BODY' })
+  {
+    const listing = await call('GET', '/experts')
+    const hits = (listing.json?.experts ?? []).filter((entry) => entry.agentId === 'clash-role')
+    check(
+      'L-02 三层同名 → 只显示 local，shadowed 里有两份',
+      hits.length === 1 && hits[0].scope === 'local' && (hits[0].shadowed ?? []).length === 2,
+      hits[0]?.shadowed?.map((entry) => entry.scope),
+    )
+    const shadowScopes = (hits[0]?.shadowed ?? []).map((entry) => entry.scope).sort()
+    check('L-02 shadowed 覆盖 project 与 harness 两档', shadowScopes.join(',') === 'harness,project', shadowScopes)
+    // 补1 的普适性：每一档的 shadowed 条目 convention 都必须有值，local 也不能是空串
+    check(
+      'L-02 shadowed 每一条的 convention 都非空（含 local 档）',
+      (hits[0]?.shadowed ?? []).every((entry) => typeof entry.convention === 'string' && entry.convention.length > 0) &&
+        hits[0]?.convention === 'workbench',
+      (hits[0]?.shadowed ?? []).map((entry) => entry.convention),
+    )
+    // 补2 的普适性：其它档的 order 都在 0 段且互不相同（local 不占 0 段）
+    check(
+      'L-02 非 local 档 order 都在 0 段递增，与 local 的 -100 段不重叠',
+      (hits[0]?.shadowed ?? []).every((entry) => typeof entry.order === 'undefined' || entry.order >= 0) && hits[0]?.order === -100,
+      { localOrder: hits[0]?.order, shadowedOrders: (hits[0]?.shadowed ?? []).map((entry) => entry.order) },
+    )
+    // D-67：harness / custom 的 convention 由 '' 变为显式值，是**有意行为**，不是副产品。
+    // 这两条断言的作用是把「有意为之」钉住——否则下次有人看到筛选器多出两项，会当成本次引入的 bug 又想着回退。
+    const harnessShadow = (hits[0]?.shadowed ?? []).find((entry) => entry.scope === 'harness')
+    check('L-02 harness 档 convention === "dsh"（D-67 有意行为，不是空串）', harnessShadow?.convention === 'dsh', { got: harnessShadow?.convention })
+    {
+      // custom 档的 roots 由 config.skillsRoots 决定；smoke 的 apply 传的是空数组，
+      // 所以这里直接对 conventionFilterValues 做单元级验证（同一处真源，不是另抄一份）。
+      const withCustom = conventionFilterValues([
+        { scope: 'custom', convention: 'custom' },
+        { scope: 'harness', convention: 'dsh' },
+        { scope: 'local', convention: 'workbench' },
+      ])
+      check('L-02 custom 档 convention === "custom"（D-67 有意行为，不是空串）', withCustom.includes('custom'), withCustom)
+      // 反向：如果沿用旧值（harness/custom 传 ''），筛选器会把它们过滤掉——这正是 D-67 要修的 bug
+      const withEmpty = conventionFilterValues([
+        { scope: 'custom', convention: '' },
+        { scope: 'harness', convention: '' },
+      ])
+      check('L-02 反证：旧值空串时筛选器确实会漏掉这两档（说明 D-67 不是为了好看）', withEmpty.length === 0, withEmpty)
+    }
+  }
+
+  /* L-04（重点）：点开被覆盖的那两份，都要能读到内容 */
+  {
+    const listing = await call('GET', '/experts')
+    const hit = (listing.json?.experts ?? []).find((entry) => entry.agentId === 'clash-role')
+    const shadowedPaths = (hit?.shadowed ?? []).map((entry) => entry.path)
+    check('L-04 前置：拿到了 2 条被覆盖路径', shadowedPaths.length === 2, shadowedPaths)
+    console.log('    L-04 被覆盖路径原始输出：')
+    for (const p of shadowedPaths) {
+      const preview = await call('GET', '/skill?path=' + encodeURIComponent(p))
+      const text = String(preview.json?.text ?? '')
+      console.log(`      ${preview.status}  ${p}`)
+      console.log(`      text 前 80 字: ${JSON.stringify(text.slice(0, 80))}`)
+      check(`L-04 被覆盖那份能读到内容：${p.split(/[\\/]/).slice(-3).join('/')}`, preview.status === 200 && text.includes('---'), { status: preview.status })
+    }
+    // 被覆盖的项目版本正文应是 PROJECT-BODY，不是 local 的
+    const projPreview = await call('GET', '/skill?path=' + encodeURIComponent(join(clashProject, 'clash-role.md')))
+    const projText = String(projPreview.json?.text ?? '')
+    check('L-04 读到的确实是被覆盖那份自己的内容（PROJECT-BODY）', projText.includes('PROJECT-BODY'), projText.slice(0, 120))
+    // D-65：只断言「含 PROJECT-BODY」不够——若实现把内容读串了（读成胜出者那份），
+    // 反向断言才是唯一能抓到的地方。胜出者（local 那份）的正文标记是 LOCAL-BODY。
+    check('L-04 被覆盖那份不含胜出者内容（不是读串成 local 那份）', !projText.includes('LOCAL-BODY'), projText.slice(0, 200))
+    check('L-04 两份被覆盖内容互不相同（各读各的，未串号）', shadowedPaths.length === 2 && (await (async () => {
+      const texts = await Promise.all(shadowedPaths.map(async (p) => String((await call('GET', '/skill?path=' + encodeURIComponent(p))).json?.text ?? '')))
+      return texts[0] !== texts[1]
+    })()))
+  }
+
+  /* L-03：同档两份同名（.claude 与 .agents），order 小者胜 */
+  {
+    await writeRole(join(projectDir, '.agents', 'agents', 'same-tier.md'), { name: 'same-tier', description: 'agents 那份', tag: 'TIER-AGENTS' })
+    await writeRole(join(projectDir, '.claude', 'agents', 'same-tier.md'), { name: 'same-tier', description: 'claude 那份', tag: 'TIER-CLAUDE' })
+    const listing = await call('GET', '/experts')
+    const hits = (listing.json?.experts ?? []).filter((entry) => entry.agentId === 'same-tier')
+    check('L-03 同档同名 → 只一条', hits.length === 1, hits.length)
+    check(
+      'L-03 order 小者胜（SKILL_CONVENTIONS 里 .agents 排在 .claude 之前）',
+      hits[0]?.convention === '.agents' && hits[0]?.scope === 'project',
+      { winner: hits[0]?.convention, order: hits[0]?.order, shadowed: hits[0]?.shadowed?.map((entry) => entry.convention) },
+    )
+    check('L-03 alsoIn 与 shadowed 都能看到对方', (hits[0]?.alsoIn ?? []).length === 1 && (hits[0]?.shadowed ?? []).length === 1, {
+      alsoIn: hits[0]?.alsoIn, shadowed: hits[0]?.shadowed,
+    })
+    // 补2 的正向验证：同 priority 时 order 真的在起作用（这里两档同为 project=20）
+    check(
+      'L-03 同档（priority 相等）时由 order 定先后，两档 priority 都是 20',
+      hits[0]?.priority === 20 && hits[0]?.shadowed?.[0]?.priority === 20 && (hits[0]?.order ?? 99) < (hits[0]?.shadowed?.[0]?.order ?? -1),
+      { winnerOrder: hits[0]?.order, loserOrder: hits[0]?.shadowed?.[0]?.order },
+    )
+    check(
+      'L-03 两档 convention 都非空（判档有值可比）',
+      Boolean(hits[0]?.convention) && Boolean(hits[0]?.shadowed?.[0]?.convention),
+      { winner: hits[0]?.convention, loser: hits[0]?.shadowed?.[0]?.convention },
+    )
+  }
+
+  /* L-05：create {scope:'local'} 落在 <localHome>/agents/<id>.md，并补建空 skills */
+  {
+    const created = await call('POST', '/expert/create', { id: 'local-only-expert', description: '只在本机用的角色', scope: 'local' })
+    const expectPath = join(localHome, 'agents', 'local-only-expert.md')
+    check('L-05 scope=local 落在 <工作台根>/agents/<id>.md', created.status === 200 && created.json?.path === expectPath, { got: created.json?.path, expect: expectPath })
+    check('L-05 文件真的写出来了', await readFile(expectPath, 'utf8').then((text) => text.includes('local-only-expert')).catch(() => false))
+    const skillsDir = await readdir(join(localHome, 'skills')).catch(() => null)
+    check('L-05 顺手补建了空的 skills 目录（与 agents 平级）', Array.isArray(skillsDir) && skillsDir.length === 0, skillsDir)
+    const listing = await call('GET', '/experts')
+    check('L-05 新建的 local 角色立刻能在列表里看到', (listing.json?.experts ?? []).some((entry) => entry.agentId === 'local-only-expert' && entry.scope === 'local'))
+  }
+
+  /* L-06：两处 summary 结构不同，都要有 local 桶 */
+  {
+    const experts = await call('GET', '/experts')
+    const skills = await call('GET', '/skills')
+    // 坑2：listExperts.summary 是对象，listSkills.summary 是数组
+    check('L-06 专家库 summary 是对象且含 local 桶', experts.json?.summary && !Array.isArray(experts.json.summary) && experts.json.summary.local >= 1, experts.json?.summary)
+    const localBucket = (skills.json?.summary ?? []).find((entry) => entry.scope === 'local')
+    check('L-06 技能面板 summary 是数组且含 local 桶', Array.isArray(skills.json?.summary) && Boolean(localBucket), skills.json?.summary?.map?.((entry) => entry.scope))
+    check('L-06 两处结构没有被改成同一种（数组/对象各自保持）', Array.isArray(skills.json?.summary) && !Array.isArray(experts.json?.summary))
+  }
+
+  /* L-10：筛选器能区分 dsh / custom（改前这两档都被空串过滤掉，根本选不到） */
+  {
+    const skills = await call('GET', '/skills')
+    const conventions = skills.json?.conventions ?? []
+    const labels = skills.json?.conventionLabels ?? {}
+    console.log('    L-10 服务端下发 conventions：', JSON.stringify(conventions))
+    // 关键：断言读的是**服务端下发的值**，不是测试自己从 roots 复算的
+    //（复算 = 抄一份前端实现来「验」前端，前端一改断言就漂移 —— L-08 踩过的坑不再踩）
+    check('L-10 筛选器能区分 dsh（改前被空串过滤，根本选不到）', conventions.includes('dsh'), conventions)
+    {
+      // custom 档：smoke 的 apply 没传 skillsRoots，用同一处真源做单元级验证
+      const withCustom = conventionFilterValues([{ scope: 'custom', convention: 'custom' }])
+      check('L-10 筛选器能区分 custom（改前被空串过滤）', withCustom.includes('custom'), withCustom)
+    }
+    check('L-10 local 档也进了筛选器（workbench）', conventions.includes('workbench'), conventions)
+    check('L-10 筛选器里不再有空串', !conventions.includes(''), conventions)
+    check(
+      'L-10 显示名是人话而不是目录名',
+      labels.dsh === 'DeepSeek Harness 通用' && labels.custom === '自定义目录' && labels.workbench === '工作台本地',
+      { dsh: labels.dsh, custom: labels.custom, workbench: labels.workbench },
+    )
+    // 一处真源：服务端算好的 conventions 必须等于 conventionFilterValues(roots) 的结果
+    check(
+      'L-10 conventions 与 roots 自洽（服务端一处真源）',
+      JSON.stringify(conventions) === JSON.stringify(conventionFilterValues(skills.json?.roots)),
+      { fromServer: conventions, recomputed: conventionFilterValues(skills.json?.roots) },
+    )
+  }
+
+  /* L-09（重点）：现有 4 个 workbench-* 角色仍全部可见，未被 local 误盖 */
+  {
+    const workbenchIds = ['workbench-code-reviewer', 'workbench-product-manager', 'workbench-senior-developer', 'workbench-tester']
+    for (const id of workbenchIds) await writeRole(join(clashHarness, `${id}.md`), { name: id, description: `${id} 角色`, tag: `HARNESS-${id}` })
+    // 再在 local 放一个「不同名」的角色，确认它不会盖别人
+    await writeRole(join(clashLocal, 'my-own-helper.md'), { name: 'my-own-helper', description: '本地独有', tag: 'LOCAL-HELPER' })
+
+    const listing = await call('GET', '/experts')
+    const all = listing.json?.experts ?? []
+    console.log('    L-09 实测：workbench-* 角色原始输出：')
+    for (const id of workbenchIds) {
+      const hit = all.find((entry) => entry.agentId === id)
+      console.log(`      ${hit ? `scope=${hit.scope} priority=${hit.priority} shadowed=${(hit.shadowed ?? []).length}` : 'MISSING'}  ${id}`)
+    }
+    check('L-09 四个 workbench-* 角色全部可见', workbenchIds.every((id) => all.some((entry) => entry.agentId === id)), workbenchIds.filter((id) => !all.some((entry) => entry.agentId === id)))
+    check('L-09 它们仍是 harness 档、id 未被 local 抢走', workbenchIds.every((id) => {
+      const hit = all.find((entry) => entry.agentId === id)
+      return hit?.scope === 'harness' && hit.priority === 10
+    }), workbenchIds.map((id) => { const h = all.find((e) => e.agentId === id); return { id, scope: h?.scope, priority: h?.priority } }))
+    check('L-09 它们没有被 local 层误盖（shadowed 为空）', workbenchIds.every((id) => (all.find((entry) => entry.agentId === id)?.shadowed ?? []).length === 0))
+    check('L-09 local 独有角色也在（不冲突就并列显示）', all.some((entry) => entry.agentId === 'my-own-helper' && entry.scope === 'local'))
+    check('L-09 local 与 harness 两档角色同时可见', all.some((entry) => entry.scope === 'local') && all.some((entry) => entry.scope === 'harness'))
+  }
+} finally {
+  /* L-08：WORKBENCH_AGENTS_HOME 生效，且真实用户目录零变化 */
+  // ① 环境变量确实生效（只说明「隔离开关拧上了」，不单独当作保护证据）
+  check(
+    'L-08 阶段一：WORKBENCH_AGENTS_HOME 指向沙箱临时目录（隔离开关已生效）',
+    process.env.WORKBENCH_AGENTS_HOME === localHome && localHome.startsWith(sandboxRoot),
+    { localHome, sandboxRoot },
+  )
+  // ② 从 tmp 读、不读真实目录：往 local 根再放一个角色，必须只在沙箱里看见
+  {
+    const probe = join(localHome, 'agents', 'l08-probe.md')
+    await writeRole(probe, { name: 'l08-probe', description: 'L-08 探针', tag: 'PROBE' })
+    const listing = await call('GET', '/experts')
+    const hit = (listing.json?.experts ?? []).find((entry) => entry.agentId === 'l08-probe')
+    check('L-08 阶段二：临时目录里新放的角色能被读到（确实从 tmp 读）', Boolean(hit) && resolve(hit.path) === resolve(probe), { got: hit?.path })
+    check('L-08 阶段二：该角色落在沙箱路径下，不在真实工作台根', Boolean(hit) && hit.path.startsWith(sandboxRoot) && !hit.path.startsWith(realWorkbenchHome), { path: hit?.path })
+
+    /* L-08 阶段三：真实目录保护（跑前/跑后零变化）
+     * D-69：RDW_REAL_WORKBENCH_HOME 一旦被设，「真实目录」就被重定向，这条保护退化成自我循环。
+     * 所以设了必须显式 WARN（进 WARN 计数），不能静默通过——静默是旧版硬编码错误的新变种。 */
+    if (realWorkbenchHomeRedirected) {
+      warn('L-08 阶段三：RDW_REAL_WORKBENCH_HOME 已被设置，真实目录保护被重定向（本条不构成真机保护证据）', {
+        override: realWorkbenchHomeOverride,
+        defaultPath: realWorkbenchHomeDefault,
+      })
+    } else {
+      check(
+        'L-08 阶段三：真实目录未被 RDW_REAL_WORKBENCH_HOME 重定向（保护面是真机路径）',
+        realWorkbenchHome === realWorkbenchHomeDefault,
+        { realWorkbenchHome },
+      )
+    }
+    // ③ 真实目录保护：跑前/跑后快照零差异（真正的证据，不是自我循环）
+    const after = {
+      workbench: snapshotDir(realWorkbenchHome),
+      agents: snapshotDir(realDshAgents),
+    }
+    const diffWorkbench = diffSnapshots(realSnapshotBefore.workbench, after.workbench)
+    const diffAgents = diffSnapshots(realSnapshotBefore.agents, after.agents)
+    console.log('    L-08 真实目录跑前/跑后快照：')
+    console.log(`      ${realWorkbenchHome}  前 ${realSnapshotBefore.workbench.size} 条 → 后 ${after.workbench.size} 条  差异 ${diffWorkbench.length} 条`)
+    console.log(`      ${realDshAgents}  前 ${realSnapshotBefore.agents.size} 条 → 后 ${after.agents.size} 条  差异 ${diffAgents.length} 条`)
+    if (diffWorkbench.length) console.log('      工作台根差异：', JSON.stringify(diffWorkbench.slice(0, 10)))
+    if (diffAgents.length) console.log('      agents 差异：', JSON.stringify(diffAgents.slice(0, 10)))
+    check('L-08 阶段三：真实工作台根跑前/跑后零变化（新增/删除/改动均为 0）', diffWorkbench.length === 0, diffWorkbench.slice(0, 10))
+    check('L-08 阶段三：真实 ~/.dsh/agents 跑前/跑后零变化', diffAgents.length === 0, diffAgents.slice(0, 10))
+    // 探针文件的清理**放到所有断言之后**（规范第 3 条）：清理早于断言 → 证据被销毁 → 断言可能永真。
+    probeToCleanup = probe
+  }
+  if (savedLocalHome === undefined) delete process.env.WORKBENCH_AGENTS_HOME
+  else process.env.WORKBENCH_AGENTS_HOME = savedLocalHome
+}
+
+/* L-08 阶段四：沙箱 config.root 的**泄漏面**零变化
+ * D-68：阶段三只守了「真实目录」，没守沙箱 config.root；而 rm(root) 在断言之后执行，
+ * 断言看到的目录已经不存在 → 探针写了 73 次也全 PASS。
+ *
+ * 保护面必须枚举（不能拿整个 root 去比）：config.root 下本来就有大量各用例**显式创建**的夹具
+ * （fake-project/、sino-project/、settings.json … 实测 58 条），全比会误报。
+ * 真正的泄漏面只有 local 档的两个写入目录：
+ *   ① <config.root>/agents/
+ *   ② <config.root>/skills/
+ * 这两处只要出现任何东西，就说明 local 根没被 WORKBENCH_AGENTS_HOME 隔离住。 */
+{
+  const after = snapshotDir(root)
+  const diffSandboxRoot = diffSnapshots(sandboxRootSnapshotBefore, after)
+  // 只取泄漏面（顶层是 agents 或 skills）
+  const leakFaces = (map) => {
+    const out = new Map()
+    for (const [k, v] of map) if (/^(agents|skills)([\\/]|$)/.test(k)) out.set(k, v)
+    return out
+  }
+  const diffAgentsFace = diffSnapshots(leakFaces(sandboxRootSnapshotBefore), leakFaces(after))
+  console.log('    L-08 沙箱 config.root 跑前/跑后快照：')
+  console.log(`      ${root}  前 ${sandboxRootSnapshotBefore.size} 条 → 后 ${after.size} 条（总差异 ${diffSandboxRoot.length} 条，多为各用例显式夹具）`)
+  console.log(`      泄漏面 <config.root>/agents 与 /skills：差异 ${diffAgentsFace.length} 条`)
+  if (diffAgentsFace.length) console.log('      泄漏面差异：', JSON.stringify(diffAgentsFace.slice(0, 10)))
+  check('L-08 阶段四：沙箱 config.root 的 agents/ 与 skills/ 泄漏面零变化', diffAgentsFace.length === 0, diffAgentsFace.slice(0, 10))
+}
+
 await rm(root, { recursive: true, force: true })
+if (probeToCleanup) await rm(probeToCleanup, { force: true }).catch(() => {})
 
 console.log(`\n结果：PASS ${passed} · WARN ${warned} · FAIL ${failed}`)
 process.exitCode = failed === 0 ? 0 : 1

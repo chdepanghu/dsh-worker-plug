@@ -1851,7 +1851,10 @@ function parseFrontmatter(text) {
 
 /** 角色/专家定义：<目录>/agents/<id>.md（WorkBuddy 的专家也是这一种文件）。 */
 async function collectExpertsInRoot(root, items) {
-  const agentsDir = join(dirname(root.path), 'agents')
+  // 专家目录不再靠「skills 根的上一级」反推：只要某个技能根不以 `skills` 结尾
+  // （自定义根、local 根的 skills 子目录等），dirname 就会指到完全错误的目录。
+  // 由 skillRootsFor 显式给出 agentsPath；只有老数据缺这个字段时才回退到旧算法。
+  const agentsDir = root.agentsPath || join(dirname(root.path), 'agents')
   const agentEntries = await readdir(agentsDir, { withFileTypes: true }).catch(() => [])
   for (const entry of agentEntries) {
     if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue
@@ -1866,6 +1869,10 @@ async function collectExpertsInRoot(root, items) {
       convention: root.convention,
       rootPath: agentsDir,
       group: `${root.label} · 角色/规范`,
+      // 同名冲突排序用：高优先级覆盖低优先级；同档再看 order（越小越优先）
+      priority: Number(root.priority ?? 0),
+      order: Number(root.order ?? 0),
+      sourceLabel: root.label,
       id: `agent:${id}`,
       agentId: id,
       name: front.name || id,
@@ -1941,18 +1948,22 @@ export function renderSkillMarkdown({ name, description, whenToUse = '', steps =
   return `${lines.join('\n')}\n`
 }
 
-/** 新建技能：默认写进 DeepSeek Harness 通用技能根，也可以写进当前项目的 .claude/skills。 */
+/** 新建技能：默认写进 DeepSeek Harness 通用技能根，也可以写进项目或工作台本地。 */
 async function createSkill(config, settings, body) {
   const name = slugifySkillName(body?.name)
   if (!name) return { ok: false, error: '技能名称请用小写字母、数字和连字符（例如 java-code-review）' }
   const description = String(body?.description ?? '').trim()
   if (!description) return { ok: false, error: '请写一句技能描述（AI 靠它判断什么时候用这个技能）' }
-  const scope = body?.scope === 'project' ? 'project' : 'harness'
+  const scope = ['project', 'local'].includes(body?.scope) ? body.scope : 'harness'
   let dir = ''
   if (scope === 'project') {
     const projectDir = String(settings.projectDir ?? '').trim()
     if (!projectDir) return { ok: false, error: '还没选项目目录，先选一个再创建项目内技能' }
     dir = join(projectDir, '.claude', 'skills', name)
+  } else if (scope === 'local') {
+    const localRoot = workbenchLocalRoot(config)
+    if (!localRoot) return { ok: false, error: '取不到工作台配置根，定位不到本地技能目录' }
+    dir = join(localRoot, 'skills', name)
   } else {
     const root = harnessSkillDir(settings)
     if (!root) return { ok: false, error: '取不到 DSH_HOME，定位不到 DeepSeek Harness 技能目录' }
@@ -2029,14 +2040,132 @@ function globalSkillDirs() {
   ]
 }
 
+/**
+ * 作用域优先级：同名角色/技能时，**数值大的胜出**。
+ * 把原先隐式的 `EXPERT_SCOPE_ORDER` 显式成数值，并插入 local 档（最高）。
+ * local = 工作台配置根下的 agents/skills，属于「这台机器上我个人私藏」的那一层。
+ */
+const SCOPE_PRIORITY = { local: 30, project: 20, custom: 20, global: 10, harness: 10 }
+
+/**
+ * 同档内的先后（`order`）用独立编号段，**不要靠 push 顺序碰巧决定**：
+ *   -100 段 = local（自成一段，保证它在任何情况下都排在所有其它档之前）
+ *      0 段 = 其余各档（按 skillRootsFor 的 push 顺序递增）
+ *
+ * ⚠️ 两条边界必须分清：
+ *   - **「local 最高」由 `priority = 30` 保证**，不是由 order 保证；
+ *   - `order` 只用于**同一个 priority 内**定先后（例如 project 与 custom 同为 20）。
+ *   若哪天 local 的 priority 被调低到与其它档相同，才会轮到 order 起作用——那时 -100 段
+ *   仍能让 local 稳定在前，但**语义已变**，必须重新审视这一处，不要默默依赖。
+ */
+const ORDER_BASE_LOCAL = -100
+
+/** 来源标签（列表里给用户看「这条从哪来的」）。 */
+const SOURCE_LABEL = {
+  local: '工作台本地',
+  project: '当前项目',
+  custom: '自定义目录',
+  global: '全局（用户级）',
+  harness: 'DeepSeek Harness',
+}
+
+/**
+ * 每个档位的 `convention`（目录约定名）都必须**有值**，不能传空串：
+ * 空串会让「按 convention 判同档先后」在这一档上没有可比值——是测点覆盖不到的空洞，
+ * 且 shadowed 里对应条目也会是空串，界面上分不清「来自哪个约定目录」。
+ *   local   → 'workbench'（工作台自有目录，与 .claude / .codex 这些约定同构）
+ *   harness → 'dsh'      （DSH 自身的 skills 根）
+ *   custom  → 'custom'   （主机/设置里额外加的目录）
+ * 有真实目录名的档（project / global）继续用目录名本身。
+ */
+const FALLBACK_CONVENTION = { local: 'workbench', harness: 'dsh', custom: 'custom' }
+
+/**
+ * D-67：`harness` / `custom` 的 convention 由 `''` 变成显式值（`'dsh'` / `'custom'`），
+ * 是**有意行为**，不是修 D-62 时的副产品：
+ *   - 旧值 `''` 会让前端筛选器把它们过滤掉（`if (root.convention)` 对空串为假），
+ *     这两档在「按目录约定筛选」里**永远选不到**——有人已在 client.js 里写过绕过它的防御代码，
+ *     说明空串一直是麻烦，不是设计。
+ *   - `push` 的第二个形参就叫 `convention`，传 `''` 不是「声明这一档没有约定」，而是「懒得填」。
+ * 判断「该回退还是该保留」的标准是**旧值有没有语义**，不是「调用点改没改」。
+ * 改动后的完整对照见 CHANGELOG 的 D-67 条目。
+ */
+export function conventionFilterValues(roots) {
+  // 前后端 + 测试共用一处真源：哪些 convention 值该出现在「按目录约定筛选」里。
+  // 放到这里而不是各写一份——否则测试复制前端实现去「验」前端，前端一改断言就漂移。
+  const seen = []
+  for (const root of roots ?? []) {
+    if (root.convention && !seen.includes(root.convention)) seen.push(root.convention)
+  }
+  return seen
+}
+
+/**
+ * convention → 人话（筛选器里显示这个，不显示目录名）。
+ * 注意与 SOURCE_LABEL 的区别：SOURCE_LABEL 按 **scope** 分，这里按 **convention** 分。
+ */
+export const CONVENTION_LABEL = {
+  workbench: '工作台本地',
+  dsh: 'DeepSeek Harness 通用',
+  custom: '自定义目录',
+  skills: '用户 skills 目录',
+  '.agents': '.agents（公共 Agent）',
+  '.agent': '.agent',
+  '.claude': '.claude（Claude）',
+  '.codex': '.codex（Codex）',
+  '.code': '.code',
+  '.cursor': '.cursor',
+  '.dsh': '.dsh（本项目专用）',
+  '.gemini': '.gemini（Gemini）',
+  '.github': '.github',
+  '.opencode': '.opencode',
+  '.cc-switch': '.cc-switch',
+}
+
+/**
+ * 工作台本地角色根：`WORKBENCH_AGENTS_HOME` 优先（测试用，不要复用 DSH_HOME——
+ * 那是 harness 根，混用会把本地角色和通用技能撞在一起），否则取工作台配置根。
+ *
+ * 约定目录结构（agents 与 skills 平级，不是 skills/agents/）：
+ *   <root>/agents/<id>.md
+ *   <root>/skills/
+ */
+function workbenchLocalRoot(config) {
+  const explicit = String(process.env.WORKBENCH_AGENTS_HOME ?? '').trim()
+  if (explicit) return explicit
+  return String(config?.root ?? '').trim()
+}
+
 function skillRootsFor(config, settings) {
   settingsHomeDir = String(settings?.homeDir ?? '')
   const roots = []
-  const push = (scope, convention, label, path, note = '') => {
+  let order = 0
+  const push = (scope, convention, label, path, note = '', agentsPath = '') => {
     if (!path) return
     const key = resolve(path).toLowerCase()
     if (roots.some((root) => resolve(root.path).toLowerCase() === key)) return
-    roots.push({ scope, convention, label, path, note, exists: existsSync(path) })
+    roots.push({
+      scope,
+      // 兜住空串：见 FALLBACK_CONVENTION 的注释（每一档都要有可比的约定名）
+      convention: convention || FALLBACK_CONVENTION[scope] || scope,
+      label,
+      path,
+      note,
+      // 坑1：专家目录必须显式给出。不能靠 dirname(path) 反推——技能根不以 `skills`
+      // 结尾时（自定义根、local 根的 skills 子目录）反推会指到完全错误的目录。
+      agentsPath: agentsPath || join(dirname(path), 'agents'),
+      priority: SCOPE_PRIORITY[scope] ?? 0,
+      // local 用独立编号段；其它档按 push 顺序。见 ORDER_BASE_LOCAL 的注释。
+      order: scope === 'local' ? ORDER_BASE_LOCAL : order++,
+      exists: existsSync(path),
+    })
+  }
+  // 0) 工作台本地（最高优先级）：用户自己在这台机器上放的角色
+  // convention 由 FALLBACK_CONVENTION 兜成 'workbench'（不传空串）：
+  // 这样「按 convention 判档位」在每一档都有可比值，shadowed 里的 local 条目也不会是空串。
+  const localRoot = workbenchLocalRoot(config)
+  if (localRoot) {
+    push('local', 'workbench', SOURCE_LABEL.local, join(localRoot, 'skills'), '工作台本地角色与技能（优先级最高，覆盖同名角色）', join(localRoot, 'agents'))
   }
   // 1) DeepSeek Harness 自己的技能根：跨项目通用，也是「新建技能」默认写入的位置
   const harness = harnessSkillDir(settings)
@@ -2067,7 +2196,9 @@ async function listSkills(config, settings) {
   const docs = []
   await collectDocs(settings.projectDir, docs)
   const summary = {}
-  for (const scope of ['harness', 'global', 'project', 'custom']) summary[scope] = { scope, roots: 0, exists: 0, skills: 0, agents: 0 }
+  // 注意：这里的 summary 是**数组**（Object.values），listExperts 那边是**对象**。
+  // client.js 里技能面板用 `data?.summary ?? []` 取这个数组，改动时两边不能混。
+  for (const scope of ['local', 'harness', 'global', 'project', 'custom']) summary[scope] = { scope, roots: 0, exists: 0, skills: 0, agents: 0 }
   for (const root of roots) {
     const bucket = summary[root.scope]
     if (!bucket) continue
@@ -2087,6 +2218,10 @@ async function listSkills(config, settings) {
     projectDir: settings.projectDir,
     harnessSkillDir: harnessSkillDir(settings),
     summary: Object.values(summary),
+    // 筛选项由服务端算好一并下发：前端与测试都读这一个值，不再各自复算一遍
+    // （复算 = 把前端实现抄进测试里，前端一改断言就漂移）。
+    conventions: conventionFilterValues(roots),
+    conventionLabels: CONVENTION_LABEL,
   }
 }
 
@@ -2104,7 +2239,15 @@ async function readSkillFile(config, settings, target) {
     // 以前漏了这一步，点专家就报「不在可读范围内」。补上：只放行「专家库扫出来过的那几条路径」，
     // 不按目录放行，免得变成任意文件读取。
     const expertListing = await listExperts(config, settings).catch(() => null)
-    const expertPaths = (expertListing?.experts ?? []).map((expert) => expert.path).filter(Boolean)
+    // 被同名高优先级角色覆盖掉的那几份也要能点开——否则界面上看得见「同名还在」却点了没反应。
+    // shadowed[].path 是同一次扫盘扫出来的路径，同样不构成任意文件读取。
+    const expertPaths = [
+      ...(expertListing?.experts ?? []).flatMap((expert) => [
+        expert.path,
+        ...(expert.shadowed ?? []).map((entry) => entry.path),
+      ]),
+      ...(expertListing?.teams ?? []).map((team) => team.path),
+    ].filter(Boolean)
     hit = expertPaths.find((path) => resolve(String(path)) === resolve(wanted))
     if (!hit) return { ok: false, error: '该路径不在本工作台可读的技能/规范/专家范围内' }
   }
@@ -2135,8 +2278,17 @@ function dshHomeDir(settings = null) {
   return home ? join(home, '.dsh') : ''
 }
 
-/** 专家文件放哪：通用 = DSH_HOME/agents；项目 = <项目>/<约定>/agents（默认 .claude）。 */
-function expertDirFor(scope, convention, settings) {
+/**
+ * 角色文件写哪：
+ *   local    = 工作台本地（WORKBENCH_AGENTS_HOME 或 config.root，优先级最高）
+ *   project  = <项目>/<约定>/agents（默认 .claude）
+ *   其它     = DSH_HOME/agents（通用）
+ */
+function expertDirFor(scope, convention, settings, config = null) {
+  if (scope === 'local') {
+    const localRoot = workbenchLocalRoot(config)
+    return localRoot ? join(localRoot, 'agents') : ''
+  }
   if (scope === 'project') {
     const projectDir = String(settings.projectDir ?? '').trim()
     if (!projectDir) return ''
@@ -2149,6 +2301,7 @@ function expertDirFor(scope, convention, settings) {
 
 function expertTargets(config, settings) {
   return {
+    local: { dir: expertDirFor('local', '', settings, config), label: '工作台本地角色（优先级最高，覆盖同名）' },
     harness: { dir: expertDirFor('harness', '', settings), label: 'DeepSeek Harness 通用专家（所有项目可用）' },
     project: { dir: expertDirFor('project', '.claude', settings), label: '当前项目专家（写进 <.claude>/agents）' },
   }
@@ -2190,34 +2343,55 @@ async function readTeamFile(file) {
   }
 }
 
-/** 专家作用域优先级：同名时以「当前项目」的为准（最贴近这个仓库的上下文）。 */
-const EXPERT_SCOPE_ORDER = { project: 0, harness: 1, global: 2, custom: 3 }
-
+/**
+ * 角色冲突裁决：**priority 降序 → order 升序 → agentId**，同名只留第一条。
+ * 原先是 `EXPERT_SCOPE_ORDER` 常量单独一套序表，和 skillRootsFor 的 push 顺序各说各话；
+ * 现在统一由 root.priority / root.order 表达，避免两套表漂移。
+ */
 async function listExperts(config, settings) {
   const roots = skillRootsFor(config, settings)
   const found = []
   const agentDirs = []
   for (const root of roots) {
-    // 技能目录可能还没建，但同级的 agents 目录里可能已经有专家：所以这里不看 root.exists
+    // 技能目录可能还没建，但 agents 目录里可能已经有角色：所以这里不看 root.exists
     const dir = await collectExpertsInRoot(root, found)
-    if (dir) agentDirs.push({ scope: root.scope, convention: root.convention, label: root.label, path: dir, exists: existsSync(dir) })
+    if (dir) agentDirs.push({ scope: root.scope, convention: root.convention, label: root.label, path: dir, exists: existsSync(dir), priority: root.priority })
   }
-  // 同一个专家名字常在 .claude/agents 和 .agents/agents 各放一份：只留一份，其余位置记进 alsoIn
+  const ranked = [...found].sort((a, b) => {
+    const byPriority = (b.priority ?? 0) - (a.priority ?? 0)
+    if (byPriority !== 0) return byPriority
+    const byOrder = (a.order ?? 0) - (b.order ?? 0)
+    if (byOrder !== 0) return byOrder
+    // 稳定：同档再同名时按 agentId 排，保证输出可复现
+    return String(a.agentId).localeCompare(String(b.agentId))
+  })
   const byId = new Map()
   const experts = []
-  for (const expert of [...found].sort((a, b) => (EXPERT_SCOPE_ORDER[a.scope] ?? 9) - (EXPERT_SCOPE_ORDER[b.scope] ?? 9))) {
+  for (const expert of ranked) {
     const hit = byId.get(expert.agentId)
     if (hit) {
+      // 被覆盖的那份：只留路径（alsoIn，向后兼容）+ 带来源信息的 shadowed（面板要能点开、能显示来源）
       hit.alsoIn = [...(hit.alsoIn ?? []), expert.path]
+      hit.shadowed = [
+        ...(hit.shadowed ?? []),
+        {
+          scope: expert.scope,
+          path: expert.path,
+          priority: expert.priority,
+          order: expert.order,
+          label: expert.sourceLabel ?? expert.scope,
+          convention: expert.convention,
+        },
+      ]
       continue
     }
-    const copy = { ...expert }
+    const copy = { ...expert, shadowed: [] }
     byId.set(expert.agentId, copy)
     experts.push(copy)
   }
   const teams = []
   for (const file of teamFiles(config, settings)) teams.push(...(await readTeamFile(file)))
-  const summary = { harness: 0, global: 0, project: 0, custom: 0 }
+  const summary = { local: 0, harness: 0, global: 0, project: 0, custom: 0 }
   for (const expert of experts) if (expert.scope in summary) summary[expert.scope] += 1
   return {
     experts,
@@ -2258,12 +2432,22 @@ async function createExpert(config, settings, body) {
   if (!id) return { ok: false, error: '专家标识请用小写字母、数字和连字符（例如 java-backend-expert）' }
   const description = String(body?.description ?? '').trim()
   if (!description) return { ok: false, error: '请写一句这个专家是干什么的（AI 靠它判断什么时候请他）' }
-  const scope = body?.scope === 'project' ? 'project' : 'harness'
-  const dir = expertDirFor(scope, String(body?.convention || '.claude'), settings)
-  if (!dir) return { ok: false, error: scope === 'project' ? '还没选项目目录，选一个再创建项目专家' : '取不到 DSH_HOME，定位不到通用专家目录' }
-  // 兜底：通用专家写进 <DSH_HOME>/agents，但工作台是从「同级 skills 目录」反推专家目录的。
-  // DSH_HOME 下没有 skills 时，写完会扫不到、界面看着像「没创建」——这里顺手建一个空目录。
-  if (scope === 'harness') {
+  const scope = ['project', 'local'].includes(body?.scope) ? body.scope : 'harness'
+  const dir = expertDirFor(scope, String(body?.convention || '.claude'), settings, config)
+  if (!dir) {
+    return {
+      ok: false,
+      error: {
+        project: '还没选项目目录，选一个再创建项目专家',
+        local: '取不到工作台配置根，定位不到本地角色目录',
+        harness: '取不到 DSH_HOME，定位不到通用专家目录',
+      }[scope],
+    }
+  }
+  // 兜底：角色写在 <root>/agents，工作台是按「同级的 skills 目录」一起扫的。
+  // 没有 skills 时扫得到角色、但面板分组会缺一条；这里顺手建一个空目录。
+  // 注意：**只在写入路径上建**，扫描（打开面板）绝不造目录。
+  if (scope === 'harness' || scope === 'local') {
     const skillsDir = join(dirname(dir), 'skills')
     if (!existsSync(skillsDir)) await mkdir(skillsDir, { recursive: true }).catch(() => {})
   }
