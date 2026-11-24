@@ -3071,6 +3071,28 @@ try {
     const got = resolveMods?.({}, tables)
     return Array.isArray(got) && got.length === 1 && got[0].tableKey === 'requirement:a'
   })())
+  // 用户实测：多个模块可以配同一个 tableKey（同一张需求池），但各自工作区目录不同。
+  // 以前把 tableKey 当模块身份用，A 模块会读到 B 的数据。身份只该认 module.key。
+  check('模块身份只认 key：findModule 按 key 精确找，不看 tableKey', (() => {
+    // 纯函数在服务端：从源码里取出函数体直接跑，避免测试里重复实现一份
+    const src = serverSource
+    const at = src.indexOf('function findModule(view, key)')
+    const fnText = src.slice(at, src.indexOf(String.fromCharCode(10) + '}', at) + 2)
+    const findMod = new Function(fnText + '; return findModule')()
+    const view = { modules: [
+      { key: 'm-a', tableKey: 'requirement:pool', title: 'A' },
+      { key: 'm-b', tableKey: 'requirement:pool', title: 'B' },
+    ] }
+    const sameKey = findMod(view, 'm-a')?.key === 'm-a' && findMod(view, 'm-b')?.key === 'm-b'
+    const notSpoofed = findMod(view, 'requirement:pool') === null
+    const prefixed = findMod(view, 'module:m-b')?.key === 'm-b'
+    return sameKey && notSpoofed && prefixed
+  })())
+  check('服务端：模块自带数据源时优先用它自己的表，不按 tableKey 去项目表池乱撞', (() => {
+    const src = serverSource
+    const codeOnly = src.split(String.fromCharCode(10)).filter((l) => !l.trim().startsWith('*') && !l.trim().startsWith('//')).join(String.fromCharCode(10))
+    return src.includes('if (module?.source) {') && !codeOnly.includes('item.tableKey === item.key')
+  })())
   check('总览只统计现存模块用到的表，删掉的模块不再出现', (() => {
     const src = serverSource
     return src.includes('const inUse = Array.isArray(view?.modules)') && src.includes('for (const table of visible)')

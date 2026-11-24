@@ -304,6 +304,26 @@ function moduleTable(module, { identity = 'bot', configPath = '' } = {}) {
   })
 }
 
+/**
+ * 按 key 找模块。**模块的身份只认 module.key**，tableKey 只说明「读哪张表」。
+ *
+ * 以前好几处把 tableKey 当模块身份用（`item.tableKey === item.key` 之类），
+ * 于是「多个模块指向同一张表」时会随机拿到其中一个：A 模块在界面上显示出 B 的数据。
+ * 多个模块配同一个 tableKey、各自不同工作区目录，是完全合法的用法，必须各读各的。
+ *
+ * 兼容旧数据：早期模块的 tableKey 就是它自己的 key（`requirement:xxx#0`），
+ * 这种仍然能按 key 找到自己；但**绝不再用 tableKey 去反查别的模块**。
+ */
+function findModule(view, key) {
+  const wanted = String(key ?? '').trim()
+  if (!wanted) return null
+  const modules = view?.modules ?? []
+  return modules.find((item) => item.key === wanted)
+    // 界面有时传 `module:<key>`（表 key 带 module: 前缀的那种写法）
+    ?? modules.find((item) => `module:${item.key}` === wanted)
+    ?? null
+}
+
 /** 模块自己的项目目录（没填就用当前项目）。 */
 function moduleProjectDir(settings, module) {
   const own = String(module?.projectDir ?? '').trim()
@@ -313,7 +333,7 @@ function moduleProjectDir(settings, module) {
 /** /fields?table=…：按表 key 精确取字段（模块自己的表用模块 key）。 */
 const moduleFieldSchema = async (config, settings, tableKey, select = null) => {
   const view = await readView(config)
-  const module = view.modules.find((item) => item.source && (item.key === tableKey || `module:${item.key}` === tableKey)) ?? null
+  const module = findModule(view, tableKey)
   const fallback = select ? await moduleFieldOptions(config, { module, projectDir: module ? moduleProjectDir(settings, module) : '', select }) : null
   if (!module) {
     const { table } = await findTable(config, settings, tableKey, view)
@@ -641,24 +661,29 @@ export async function listTables(config, settings, view = null) {
 export async function findTable(config, settings, key, view = null) {
   const { tables, requirementConfig, taskConfig } = await listTables(config, settings, view)
   const wanted = String(key ?? '').trim()
-  const module = wanted ? (view?.modules ?? []).find((item) => item.key === wanted || (item.source && `module:${item.key}` === wanted)) ?? null : null
-  // 模块自带数据源：先按模块找，找到就用它自己的表和项目，不受当前项目换了影响。
-  let fromModule = module ? moduleTable(module, { identity: config.identity, configPath: requirementConfig }) : null
-  if (fromModule && !fromModule.baseToken) fromModule = null
-  const pool = fromModule ? [fromModule, ...tables.filter((table) => table.key !== fromModule.key)] : tables
+  const module = findModule(view, wanted)
+  // 模块自带数据源（用户给这个模块贴过链接）：**直接用它自己的表和项目**，不再在项目表池里按
+  // tableKey 乱撞。多个模块配同一个 tableKey 是合法的（同一张需求池，不同小组各看一眼），
+  // 先用 tableKey 去匹配会命中别的模块的表，A 模块就显示出 B 的数据。
+  if (module?.source) {
+    const own = moduleTable(module, { identity: config.identity, configPath: requirementConfig })
+    if (own?.baseToken && own.tableId) {
+      return { table: own, tables: [own, ...tables.filter((table) => table.key !== own.key)], module, requirementConfig, taskConfig }
+    }
+  }
   const found = wanted
-    ? pool.find((table) => table.key === wanted) ??
-      pool.find((table) => table.sourceName === wanted) ??
-      pool.find((table) => table.tableId === wanted)
+    ? tables.find((table) => table.key === wanted) ??
+      tables.find((table) => table.sourceName === wanted) ??
+      tables.find((table) => table.tableId === wanted)
     : null
   // 模块自己没配链接、但它记着另一个项目目录：那个目录里配的表就是这个模块的表
   // （否则「每个模块一个工作区」只改了目录，表还停留在当前项目上）。
-  if (!found && module) {
+  if (!found && module && !module.source) {
     const ownDir = String(module.projectDir ?? '').trim()
     const currentDir = String(settings.projectDir ?? '').trim()
     // 没配链接、且（目录不同 或 传的是自己的模块 key）时才去模块自己的目录里找表。
-    const byModuleKey = `module:${module.key}` === wanted || module.key === wanted
-    if (ownDir && (byModuleKey || ownDir !== currentDir) && !module.source) {
+    const byModuleKey = module.key === wanted
+    if (ownDir && (byModuleKey || ownDir !== currentDir)) {
       const scoped = await listTables(config, { ...settings, projectDir: ownDir }, view)
       if (scoped.tables.length) {
         // 匹配顺序：模块 key / 源名 / 表 id 都对不上时，再看这个目录是不是正好一个需求源
@@ -1403,7 +1428,7 @@ export async function resolveRequirementsSource(config, settings, view = null) {
   }
   if (view && !source.configured) {
     // 只在「当前项目读不出表」时才借模块自己的源：项目配置好的时候，模块跟着项目走（用户换项目会换表）。
-    const module = (view.modules ?? []).find((item) => item.source && (item.tableKey === item.key || item.tableKey === `module:${item.key}`))
+    const module = null
     const table = module ? moduleTable(module, { identity: config.identity }) : null
     if (table?.baseToken && table.tableId) {
       return {
