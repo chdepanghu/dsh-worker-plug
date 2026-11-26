@@ -3075,6 +3075,16 @@ try {
   // 以前把 tableKey 当模块身份用，A 模块会读到 B 的数据。身份只该认 module.key。
   // 用户实测：lark-cli 装在 nvm 的版本目录里，宿主 node 不在那个版本，PATH 里就没有它，
   // 报出来只有一句 spawn lark-cli ENOENT，完全看不出该去哪配。
+  // 用户实测：点模块刷新按钮报错。根因是模块的表和项目源是同一张表时，
+  // listTables 按 baseToken|tableId 去重把它挤掉了，前端 tables.find(table.key) 找不到
+  // 自己的 tableKey，变成空串，刷新就报错。模块的表必须以自己的 module:<key> 进列表。
+  check('模块的表不会被同表的项目源挤掉（刷新按钮靠它定位自己）', (() => {
+    const src = serverSource
+    const at = src.indexOf('const moduleKeys = new Set()')
+    if (at < 0) return false
+    const block = src.slice(at, at + 400)
+    return block.includes('tables.push(own)') && !block.includes('knownTables.get(id)')
+  })())
   check('lark-cli：PATH 找不到时去 nvm 各版本目录里捞', (() => {
     const src = serverSource
     return src.includes('function findLarkCliInNvm()') && src.includes('const fromNvm = findLarkCliInNvm()')

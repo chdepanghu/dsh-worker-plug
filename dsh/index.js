@@ -659,22 +659,18 @@ export async function listTables(config, settings, view = null) {
       }),
     )
   }
-  // 模块自己配了链接、但项目默认源是另一张表时，这张表也要能被模块自己的字段映射读到。
-  const knownTables = new Map()
-  for (const table of tables) knownTables.set(`${table.baseToken}|${table.tableId}`, table)
+  // 模块自己配了链接：这张表要能被模块自己的字段映射读到。
+  //
+  // 注意：**模块的表必须以它自己的 module:<key> 进列表**，不能因为「和项目源是同一张表」
+  // 就被去重掉。前端 TableModule 用 table.key 去 tables 里找自己（tableKey = table?.key），
+  // 找不到就变成空串，点刷新直接报错。同一张表给多个模块看是合法用法，各留一条。
+  const moduleKeys = new Set()
   for (const module of view?.modules ?? []) {
     const own = moduleTable(module, { identity: config.identity })
     if (!own?.baseToken || !own.tableId) continue
-    const id = `${own.baseToken}|${own.tableId}`
-    const existing = knownTables.get(id)
-    if (existing) {
-      // 已有同表的项目表：把模块的字段映射叠上去，保证模块按自己的映射读，不串列。
-      existing.fieldMap = own.fieldMap ?? existing.fieldMap
-      existing.identity = own.identity
-      continue
-    }
+    if (moduleKeys.has(own.key)) continue
+    moduleKeys.add(own.key)
     tables.push(own)
-    knownTables.set(id, own)
   }
   const generic = namedSources(sino?.config?.skills?.['feishu-task-intake'], 'sources', 'defaultSource')
   for (const source of generic?.sources ?? []) {
