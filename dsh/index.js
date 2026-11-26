@@ -11,7 +11,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { readFile, mkdir, readdir, rm, stat, writeFile, appendFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
@@ -32,6 +32,25 @@ const MAX_OUTPUT = 4 * 1024 * 1024
 const LARK_TIMEOUT_MS = 45_000
 
 /* ------------------------------------------------------------------ 进程 */
+
+/**
+ * 把 spawn 的原始错误翻译成用户能照着做的提示。
+ *
+ * 原始信息只有一句 `spawn lark-cli ENOENT`：既没说是什么、也没说去哪配。
+ * 这里补上「是什么、怎么修、本机哪里有」。
+ */
+function describeSpawnError(error, command) {
+  const raw = String(error?.message ?? error)
+  if (error?.code !== 'ENOENT') return { ok: false, code: -1, stdout: '', stderr: raw }
+  const isLark = String(command).includes('lark-cli')
+  const parts = [`找不到可执行文件「${command}」。`]
+  parts.push(isLark
+    ? '请在工作台「设置」里填写 lark-cli 的完整路径，或先安装：npm i -g @larksuite/cli'
+    : '请确认这个命令已安装，并在工作台设置里填写完整路径。')
+  const found = findLarkCliInNvm()
+  if (found) parts.push(`本机检测到可用：${found}`)
+  return { ok: false, code: -1, stdout: '', stderr: parts.join(' '), enoent: true, missingCommand: command }
+}
 
 function runCommand(command, args, { timeoutMs = LARK_TIMEOUT_MS } = {}) {
   return new Promise((resolvePromise) => {
@@ -61,7 +80,7 @@ function runCommand(command, args, { timeoutMs = LARK_TIMEOUT_MS } = {}) {
     child.stderr?.on('data', (chunk) => {
       if (stderr.length < MAX_OUTPUT) stderr += String(chunk)
     })
-    child.on('error', (error) => finish({ ok: false, code: -1, stdout, stderr: String(error?.message ?? error) }))
+    child.on('error', (error) => finish(describeSpawnError(error, command)))
     child.on('close', (code) => finish({ ok: code === 0, code: code ?? -1, stdout, stderr }))
   })
 }
@@ -111,9 +130,51 @@ async function runLark(wrapper, args) {
   return runCommand(wrapper.fallback.file, [...wrapper.fallback.args, ...args])
 }
 
-/** 解析 lark-cli 的位置：先配置、再 PATH（where.exe），最后退回裸名。 */
+/**
+ * 在 nvm 的各个 node 版本目录里找 lark-cli。
+ *
+ * 为什么需要：nvm 把全局包装在 <nvm>/vX.Y.Z/ 下，只有「当前激活的那个版本」才在 PATH 里。
+ * 用户切过 node 版本（或宿主进程用的 node 和装 lark-cli 的版本不同）之后，
+ * where.exe 就找不到它了，报出来只有一句 spawn lark-cli ENOENT，完全看不出该去哪配。
+ */
+function findLarkCliInNvm() {
+  if (process.platform !== 'win32') return ''
+  const roots = []
+  const envNvm = String(process.env.NVM_HOME ?? '').trim()
+  if (envNvm) roots.push(envNvm)
+  const appData = String(process.env.APPDATA ?? '').trim()
+  if (appData) roots.push(join(appData, 'nvm'))
+  roots.push('C:\\\\nvm', 'D:\\\\soft\\\\nvm')
+  const candidates = []
+  for (const root of roots) {
+    if (!root || !existsSync(root)) continue
+    let versions = []
+    try {
+      versions = readdirSync(root, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name))
+        .map((entry) => entry.name)
+    } catch { continue }
+    // 版本号大的优先（v22 > v20 > v18）
+    versions.sort((a, b) => {
+      const pa = a.slice(1).split('.').map(Number)
+      const pb = b.slice(1).split('.').map(Number)
+      for (let i = 0; i < 3; i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pb[i] || 0) - (pa[i] || 0) }
+      return 0
+    })
+    for (const version of versions) {
+      for (const ext of ['.cmd', '.exe', '.bat']) {
+        const file = join(root, version, `lark-cli${ext}`)
+        if (existsSync(file)) candidates.push(file)
+      }
+    }
+  }
+  return candidates[0] || ''
+}
+
+/** 解析 lark-cli 的位置：先配置、再 PATH（where.exe）、再 nvm 各版本目录，最后退回裸名。 */
 async function resolveLarkCli(configured) {
-  if (configured) return configured
+  const explicit = String(configured ?? '').trim()
+  if (explicit) return explicit
   if (process.platform === 'win32') {
     const probe = await runCommand('where.exe', ['lark-cli'], { timeoutMs: 10_000 })
     const lines = probe.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
@@ -127,6 +188,9 @@ async function resolveLarkCli(configured) {
       }
     }
     if (lines[0]) return lines[0]
+    // PATH 里没有：多半是 nvm 装了但没激活那个版本，去各版本目录里捞一个。
+    const fromNvm = findLarkCliInNvm()
+    if (fromNvm) return fromNvm
   }
   return 'lark-cli'
 }
@@ -155,6 +219,8 @@ const DEFAULT_SETTINGS = {
   projectDir: '',
   skillsRoots: [],
   expert: '',
+  // lark-cli 的完整路径。留空则自动探测（PATH → nvm 各版本目录）。
+  larkCli: '',
   // 全局默认：新建流水线是否用 AgentTeams 团队执行（'true' / ''）。每条流水线仍可单独覆盖。
   flowTeamMode: '',
   updatedAt: '',

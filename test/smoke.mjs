@@ -3073,6 +3073,24 @@ try {
   })())
   // 用户实测：多个模块可以配同一个 tableKey（同一张需求池），但各自工作区目录不同。
   // 以前把 tableKey 当模块身份用，A 模块会读到 B 的数据。身份只该认 module.key。
+  // 用户实测：lark-cli 装在 nvm 的版本目录里，宿主 node 不在那个版本，PATH 里就没有它，
+  // 报出来只有一句 spawn lark-cli ENOENT，完全看不出该去哪配。
+  check('lark-cli：PATH 找不到时去 nvm 各版本目录里捞', (() => {
+    const src = serverSource
+    return src.includes('function findLarkCliInNvm()') && src.includes('const fromNvm = findLarkCliInNvm()')
+  })())
+  check('lark-cli：ENOENT 报错要能照着做（说清是什么、怎么修、本机哪里有）', (() => {
+    const src = serverSource
+    return src.includes('function describeSpawnError') &&
+      src.includes('找不到可执行文件') &&
+      src.includes('npm i -g @larksuite/cli') &&
+      src.includes('本机检测到可用')
+  })())
+  check('设置里能存 lark-cli 路径（以前不在 DEFAULT_SETTINGS，会被静默丢弃）', (() => {
+    const src = serverSource
+    const block = src.slice(src.indexOf('const DEFAULT_SETTINGS = {'), src.indexOf('function settingsFile'))
+    return block.includes("larkCli: ''")
+  })())
   check('模块身份只认 key：findModule 按 key 精确找，不看 tableKey', (() => {
     // 纯函数在服务端：从源码里取出函数体直接跑，避免测试里重复实现一份
     const src = serverSource
