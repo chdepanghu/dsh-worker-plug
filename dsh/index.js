@@ -272,6 +272,10 @@ const DEFAULT_VIEW = {
   collapsedModules: [], // 折叠的模块
   writeBackOnDrag: false, // 拖动卡片换模块时是否回写飞书
   railWidth: 168, // 左侧模块栏宽度（可拖动调整，120~380）
+  // 需求3：是否显示「📄 飞书文档」工具模块。缺省 false → 老用户（无此字段）也隐藏。
+  // 用独立布尔字段而不是 hiddenModules：hiddenModules 语义是「用户主动隐藏了什么」，
+  // 用它表达默认隐藏需要往老文件写 'docs'（迁移写盘），且恢复时语义打架。
+  showDocsModule: false,
 }
 
 /** 侧边栏宽度：只收 120~380 之间的整数，别的当默认值。 */
@@ -317,6 +321,11 @@ function sanitizeModule(item, index) {
   const template = typeof item.template === 'string' ? item.template.trim() : ''
   if (/^[a-z][a-z0-9-]{0,31}$/.test(template)) out.template = template
   if (typeof item.projectDir === 'string' && item.projectDir.trim()) out.projectDir = item.projectDir.trim()
+  // 模块级开发指令模板（需求1）：≤8000 字，空/缺省 = 用默认指令。
+  // 注意：这是白名单过滤器，不加这一行 writeView 会把模板字段静默丢掉。
+  if (typeof item.instructionTemplate === 'string' && item.instructionTemplate.trim()) {
+    out.instructionTemplate = item.instructionTemplate.slice(0, 8000)
+  }
   const source = sanitizeModuleSource(item.source)
   if (source) out.source = source
   return out
@@ -479,8 +488,12 @@ async function readView(config) {
       moduleOrder: asStringArray(source.moduleOrder),
       hiddenModules: asStringArray(source.hiddenModules),
       collapsedModules: asStringArray(source.collapsedModules),
-      writeBackOnDrag: Boolean(source.writeBackOnDrag),
+      writeBackOnDrag: source.writeBackOnDrag === true,
       railWidth: clampRailWidth(source.railWidth),
+      // 需求3：缺省 false（老用户 view.json 无此字段也隐藏飞书文档模块）。
+      // 严格 === true：与前端 railModules 的 `view?.showDocsModule === true` 同一真值口径，
+      // 避免脏数据（字符串 "false"）被 Boolean() 误判成 true、前后端得出相反结论。
+      showDocsModule: source.showDocsModule === true,
     }
   } catch {
     return { ...DEFAULT_VIEW, modules: [], tables: {}, filters: [], listFields: [], cardFields: [], moduleOrder: [], hiddenModules: [], collapsedModules: [] }
@@ -514,6 +527,8 @@ async function writeView(config, patch) {
   if (Array.isArray(patch?.collapsedModules)) next.collapsedModules = asStringArray(patch.collapsedModules)
   if (typeof patch?.writeBackOnDrag === 'boolean') next.writeBackOnDrag = patch.writeBackOnDrag
   if (patch?.railWidth !== undefined) next.railWidth = clampRailWidth(patch.railWidth)
+  // 需求3：显示/隐藏飞书文档模块开关
+  if (typeof patch?.showDocsModule === 'boolean') next.showDocsModule = patch.showDocsModule
   next.updatedAt = new Date().toISOString()
   await mkdir(dirname(viewFile(config)), { recursive: true })
   await writeFile(viewFile(config), `${JSON.stringify(next, null, 2)}\n`, 'utf8')

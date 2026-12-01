@@ -3276,7 +3276,8 @@ check(
     collectText(flowNode).join(' ').includes('专家团 · 全栈交付'),
   collectByType(flowNode, 'input').map((node) => String(node.props.value ?? '')),
 )
-check('左边导航同时有「AI 全流程」与「飞书文档」入口', collectText(railFrame).join(' ').includes('AI 全流程') && collectText(railFrame).join(' ').includes('飞书文档'), collectText(railFrame).join(' ').slice(0, 150))
+// 需求3：飞书文档模块默认隐藏（showDocsModule 缺省 false），AI 全流程等其它入口照常
+check('左边导航有「AI 全流程」入口，且默认不显示「飞书文档」（需求3）', collectText(railFrame).join(' ').includes('AI 全流程') && !collectText(railFrame).join(' ').includes('飞书文档'), collectText(railFrame).join(' ').slice(0, 150))
 check('顶栏与左栏都显示新名字「AI Native 工作台」', collectText(frameClosed).join(' ').includes('AI Native 工作台'))
 check('新增阶段行会换行不塌（窄容器也不裁切）', clientSource.includes('.rdw-stage{') && clientSource.includes('flex-wrap:wrap') && clientSource.includes('.rdw-stage-note{'))
 
@@ -3764,6 +3765,711 @@ try {
   console.log(`      泄漏面 <config.root>/agents 与 /skills：差异 ${diffAgentsFace.length} 条`)
   if (diffAgentsFace.length) console.log('      泄漏面差异：', JSON.stringify(diffAgentsFace.slice(0, 10)))
   check('L-08 阶段四：沙箱 config.root 的 agents/ 与 skills/ 泄漏面零变化', diffAgentsFace.length === 0, diffAgentsFace.slice(0, 10))
+}
+
+/* --------------------- [17] 需求2：确认开工三级降级 + 指令弹窗（T2-01~T2-10） */
+
+console.log('\n[17] 需求2：确认开工三级降级 + 指令弹窗')
+
+{
+  const start = pure.startTaskInWorkspace
+  check('T2-00 startTaskInWorkspace 已导出到 __pure', typeof start === 'function', typeof start)
+
+  // 造一个可控的 sessions/workspaces 桩：每级都能独立打开/关闭
+  const makeStub = (opts = {}) => {
+    const calls = { create: [], prompt: [], retain: [], release: 0, wsCreate: [], openSession: [] }
+    const sessions = {
+      create: async (arg) => {
+        calls.create.push(arg)
+        if (opts.createThrows) throw new Error('create 炸了')
+        if (opts.createResult !== undefined) return opts.createResult
+        return { ok: true, value: { sessionId: 'sess-new-1' } }
+      },
+      retain: (id) => {
+        calls.retain.push(id)
+        return {
+          ready: Promise.resolve({
+            session: {
+              prompt: async (parts, mode) => {
+                calls.prompt.push({ id, parts, mode })
+                if (opts.promptThrows) throw new Error('prompt 炸了')
+                if (opts.promptRejects) return { ok: false, error: { message: '宿主拒绝' } }
+                return { ok: true }
+              },
+            },
+          }),
+          release: () => { calls.release += 1 },
+        }
+      },
+      binding: () => null,
+    }
+    const workspaces = opts.noWorkspaces ? undefined : {
+      create: async (arg) => {
+        calls.wsCreate.push(arg)
+        if (opts.wsThrows) throw new Error('ws 炸了')
+        return { workspaceId: 'ws-1' }
+      },
+    }
+    const uiWorkspace = { openSession: (id) => calls.openSession.push(id) }
+    return { service: { sessions, workspaces, uiWorkspace }, calls }
+  }
+
+  // 一个能驱动 DetailView 的渲染助手：注入 taskDialog(useState#0) / taskDraft(#1) / taskBusy(#2)
+  const renderDetail = (overrides, props = {}, label = 'DetailView') => {
+    const base = {
+      item: sampleItem,
+      settings: { projectDir: 'D:\\p' },
+      runs: [],
+      instruction: '',
+      copyInstruction: () => {},
+      writeBack: () => {},
+      chooseDirectory: () => {},
+      onUpdateRun: () => {},
+      onClose: () => {},
+      setToast: () => {},
+      service: {},
+    }
+    return withInjectedState(overrides, () => renderComponent('DetailView', { ...base, ...props }, label))
+  }
+  const allNodesOf = (node) => {
+    const out = []
+    ;(function walk(n) {
+      if (!n || typeof n !== 'object') return
+      out.push(n)
+      for (const c of n.children ?? []) walk(c)
+    })(node)
+    return out
+  }
+  const buttonLabels = (node) => collectByType(node, 'button').map((b) => collectText(b).join(''))
+  const findButton = (node, label) => collectByType(node, 'button').find((b) => collectText(b).join('').includes(label))
+
+  /* T2-01：弹窗打开 → textarea 预填当前渲染结果，可编辑 */
+  {
+    const openNode = renderDetail({ 0: { text: '预填指令', level: null, reason: '' }, 1: '预填指令' }, {}, 'DetailView（T2-01 弹窗打开）')
+    const draftField = allNodesOf(openNode).find((n) => typeof n.type === 'function' && n.props?.textarea === true && n.props?.value === '预填指令')
+    check('T2-01 弹窗打开：textarea 预填当前渲染结果', Boolean(draftField), allNodesOf(openNode).filter((n) => typeof n.type === 'function').map((n) => n.props?.value))
+    check('T2-01 弹窗打开：textarea 可编辑（onChange 是函数）', Boolean(draftField) && typeof draftField.props.onChange === 'function')
+    // 入口按钮存在（用户从这里打开弹窗）
+    const entryNode = renderDetail({}, {}, 'DetailView（T2-01 入口）')
+    check('T2-01 有「生成开发指令…」入口按钮', buttonLabels(entryNode).some((t) => t.includes('生成开发指令')), buttonLabels(entryNode))
+  }
+
+  /* T2-02：建会话成功 → create 调 1 次、prompt 收到与 textarea 一致的文本、level:'new-session' */
+  {
+    const { service, calls } = makeStub()
+    const text = '这是弹窗里编辑后的指令'
+    const r = await start(service, text, 'D:\\proj', 'sess-current')
+    check('T2-02 建会话成功：level=new-session', r.ok === true && r.level === 'new-session' && r.sessionId === 'sess-new-1', r)
+    check('T2-02 建会话成功：sessions.create 只调 1 次', calls.create.length === 1, calls.create)
+    check('T2-02 建会话成功：prompt 收到的文本与传入一致', calls.prompt.length === 1 && calls.prompt[0].parts[0].text === text, calls.prompt[0])
+    check('T2-02 建会话成功：prompt 用 queue 模式', calls.prompt[0]?.mode === 'queue', calls.prompt[0]?.mode)
+    check('T2-02 建会话成功：openSession 切前台 + 句柄释放', calls.openSession[0] === 'sess-new-1' && calls.release === 1, { open: calls.openSession, release: calls.release })
+  }
+
+  /* T2-02b：create 两种返回形态（字符串 / 裸 {sessionId}）都要吃 */
+  {
+    const a = await start(makeStub({ createResult: 'sess-string' }).service, 'x', 'D:\\proj', 'cur')
+    check('T2-02b create 返回字符串形态也能识别', a.ok === true && a.sessionId === 'sess-string', a)
+    const b = await start(makeStub({ createResult: { sessionId: 'sess-bare' } }).service, 'x', 'D:\\proj', 'cur')
+    check('T2-02b create 返回裸 {sessionId} 也能识别', b.ok === true && b.sessionId === 'sess-bare', b)
+  }
+
+  /* T2-03：建会话失败降级 → promptCurrentSession，level:'current-session' */
+  {
+    const { service, calls } = makeStub({ createResult: { ok: false, error: { message: '拒绝' } } })
+    service.sessions.binding = (id) => ({ session: { prompt: async (parts, mode) => { calls.prompt.push({ id, parts, mode }); return { ok: true } } } })
+    const r = await start(service, 'x', 'D:\\proj', 'sess-current')
+    check('T2-03 建会话失败（ok:false）→ 降级 current-session', r.ok === true && r.level === 'current-session', r)
+    // create 抛异常同样降级
+    const s2 = makeStub({ createThrows: true })
+    s2.service.sessions.binding = (id) => ({ session: { prompt: async (parts, mode) => { s2.calls.prompt.push({ id, parts, mode }); return { ok: true } } } })
+    const r2 = await start(s2.service, 'x', 'D:\\proj', 'sess-current')
+    check('T2-03 建会话抛异常 → 降级 current-session（不抛给用户）', r2.ok === true && r2.level === 'current-session', r2)
+  }
+
+  /* T2-04：全失败降级 → 剪贴板，level:'clipboard' */
+  {
+    const { service } = makeStub({ createThrows: true })
+    const saved = globalThis.navigator
+    let copied = ''
+    globalThis.navigator = { clipboard: { writeText: async (t) => { copied = t } } }
+    try {
+      const r = await start(service, '兜底正文', 'D:\\proj', '')
+      check('T2-04 前两级都失败 → 剪贴板兜底', r.ok === true && r.level === 'clipboard' && copied === '兜底正文', { r, copied })
+    } finally {
+      if (saved === undefined) delete globalThis.navigator
+      else globalThis.navigator = saved
+    }
+    // 三级全挂 → ok:false 带 reason，不抛异常
+    const s2 = makeStub({ createThrows: true })
+    const saved2 = globalThis.navigator
+    globalThis.navigator = { clipboard: { writeText: async () => { throw new Error('剪贴板不可用') } } }
+    try {
+      const r = await start(s2.service, 'x', 'D:\\proj', '')
+      check('T2-04 三级全挂 → ok:false 带 reason（不抛异常）', r.ok === false && r.level === 'none' && Boolean(r.reason), r)
+    } finally {
+      if (saved2 === undefined) delete globalThis.navigator
+      else globalThis.navigator = saved2
+    }
+  }
+
+  /* T2-05：无目录 → 「确认」禁用，不调 sessions.create */
+  {
+    // 组件层：settings.projectDir 为空 → 确认按钮 disabled + 提示
+    const noDirNode = renderDetail({ 0: { text: 'x', level: null, reason: '' }, 1: 'x' }, { settings: { projectDir: '' } }, 'DetailView（T2-05 无目录）')
+    const confirmBtn = findButton(noDirNode, '确认，开始任务')
+    check('T2-05 无目录：确认按钮 disabled', Boolean(confirmBtn) && confirmBtn.props?.disabled === true, confirmBtn?.props)
+    check('T2-05 无目录：给出「先给这个模块选工作区目录」提示', collectText(noDirNode).join(' ').includes('先给这个模块选工作区目录'))
+    // 纯函数层：dir 为空 → 不建会话
+    const { service, calls } = makeStub()
+    service.sessions.binding = (id) => ({ session: { prompt: async (parts, mode) => { calls.prompt.push({ id, parts, mode }); return { ok: true } } } })
+    const r = await start(service, 'x', '', 'sess-current')
+    check('T2-05 无目录：不调 sessions.create', calls.create.length === 0 && r.level === 'current-session', { create: calls.create, r })
+  }
+
+  /* T2-06：确认后写 /runs 状态 in-progress + note '已确认开工'
+   * 两层：① HTTP 端点本身（服务端行为）② 纯函数 runConfirmTask 确实按约定调用 onUpdateRun */
+  {
+    const handed = await call('POST', '/runs', { tableKey: 'requirement:demo', recordId: 'rec-t206', title: 'T2-06 需求', projectDir: 'D:\\proj', status: 'handed-off', note: '已复制开发指令' })
+    const runId = (handed.json?.items ?? []).find((x) => x.recordId === 'rec-t206')?.id
+    check('T2-06 前置：handOff 造出一条 handed-off 记录', Boolean(runId), handed.json?.items?.length)
+    const updated = await call('POST', '/runs/status', { id: runId, status: 'in-progress', note: '已确认开工' })
+    const rec = (updated.json?.items ?? []).find((x) => x.id === runId)
+    check('T2-06 确认后 /runs 该任务 status=in-progress', rec?.status === 'in-progress', rec)
+    check('T2-06 确认后 /runs 该任务 note=已确认开工', rec?.note === '已确认开工', rec?.note)
+
+    // 纯函数层：runConfirmTask 有 sessions 且发送成功时，必须调 onUpdateRun(id,'in-progress','已确认开工') 且 wroteRun=true
+    const runConfirm = pure.runConfirmTask
+    check('T2-06 runConfirmTask 已导出到 __pure', typeof runConfirm === 'function', typeof runConfirm)
+    const runCalls = []
+    const wbCalls = []
+    const { service } = makeStub()
+    const rc = await runConfirm({
+      service,
+      text: '要发的指令',
+      dir: 'D:\\proj',
+      currentSessionId: 'cur',
+      onUpdateRun: async (id, status, note) => { runCalls.push({ id, status, note }) },
+      writeBack: async (field, value) => { wbCalls.push({ field, value }) },
+      itemId: 'rec-abc',
+      title: 'T2-06',
+    })
+    check('T2-06 纯函数：发送成功后调 onUpdateRun(in-progress, 已确认开工)', runCalls.length === 1 && runCalls[0].status === 'in-progress' && runCalls[0].note === '已确认开工', runCalls)
+    check('T2-06 纯函数：wroteRun=true（如实反映真的写了 runs）', rc.wroteRun === true, rc)
+    check('T2-06 纯函数：回写飞书状态为「开发中」', wbCalls.length === 1 && wbCalls[0].field === 'status' && wbCalls[0].value === '开发中', wbCalls)
+  }
+
+  /* T2-07：同一任务确认两次仍只 1 条，generated 递增（沿用 runTaskKey 折叠） */
+  {
+    const first = await call('POST', '/runs', { tableKey: 'requirement:demo', recordId: 'rec-t207', title: 'T2-07 需求', projectDir: 'D:\\proj', status: 'in-progress', note: '已确认开工' })
+    const id1 = (first.json?.items ?? []).find((x) => x.recordId === 'rec-t207')?.id
+    const gen1 = (first.json?.items ?? []).find((x) => x.recordId === 'rec-t207')?.generated
+    const second = await call('POST', '/runs', { tableKey: 'requirement:demo', recordId: 'rec-t207', title: 'T2-07 需求', projectDir: 'D:\\proj', status: 'in-progress', note: '已确认开工' })
+    const same = (second.json?.items ?? []).filter((x) => x.recordId === 'rec-t207')
+    const gen2 = same[0]?.generated
+    check('T2-07 确认两次仍只 1 条记录', same.length === 1, same.length)
+    check('T2-07 同一任务 id 稳定不变', same[0]?.id === id1, { id1, id2: same[0]?.id })
+    check('T2-07 generated 递增（第二次 > 第一次）', Number(gen2) > Number(gen1 ?? 0), { gen1, gen2 })
+  }
+
+  /* T2-08：编辑后发送 → 发出文本 = 编辑后内容 */
+  {
+    const { service, calls } = makeStub()
+    const edited = '用户改过的内容：只改后端接口'
+    const r = await start(service, edited, 'D:\\proj', 'cur')
+    check('T2-08 编辑后发送：prompt 收到的是编辑后文本', r.ok === true && calls.prompt[0]?.parts[0].text === edited, calls.prompt[0]?.parts[0]?.text)
+  }
+
+  /* T2-09：旧宿主无 sessions → 不报错，走复制；且**不写 runs、不回写飞书**（问题 B 方案2）
+   * 判据 B1/B2/B3 全在这里覆盖 */
+  {
+    const runConfirm = pure.runConfirmTask
+    const runCalls = []
+    const wbCalls = []
+    let copied = ''
+    // B2：旧宿主（无 sessions）→ 纯复制，不调 startTaskInWorkspace / onUpdateRun / writeBack
+    const rc = await runConfirm({
+      service: { uiWorkspace: {} }, // 无 sessions
+      text: '旧宿主正文',
+      dir: 'D:\\proj',
+      currentSessionId: '',
+      onUpdateRun: async (...args) => { runCalls.push(args) },
+      writeBack: async (...args) => { wbCalls.push(args) },
+      clipboard: { writeText: async (t) => { copied = t } },
+      itemId: 'rec-old',
+      title: 'T2-09',
+    })
+    check('T2-09 旧宿主：走复制，level=clipboard', rc.ok === true && rc.level === 'clipboard' && copied === '旧宿主正文', { rc, copied })
+    check('T2-09 旧宿主：wroteRun=false（如实反映没写 runs）', rc.wroteRun === false, rc)
+    check('T2-09 旧宿主：不调 onUpdateRun（不把任务标成开工）', runCalls.length === 0, runCalls)
+    check('T2-09 旧宿主：不回写飞书', wbCalls.length === 0, wbCalls)
+
+    // B1/B3 组件层：文案 + onClick 分支
+    const oldHostNode = renderDetail({ 0: { text: 'x', level: null, reason: '' }, 1: 'x' }, { service: {} }, 'DetailView（T2-09 旧宿主）')
+    const oldBtn = findButton(oldHostNode, '复制指令')
+    check('T2-09 B1：旧宿主主按钮文案为「复制指令」（不含"确认""开始任务"）', Boolean(oldBtn) && !collectText(oldBtn).join('').includes('确认') && !collectText(oldBtn).join('').includes('开始任务'), buttonLabels(oldHostNode))
+    const newHostNode = renderDetail({ 0: { text: 'x', level: null, reason: '' }, 1: 'x' }, { service: makeStub().service }, 'DetailView（T2-09 新宿主）')
+    const newBtn = findButton(newHostNode, '确认，开始任务')
+    check('T2-09 B3：有 sessions 时文案为「确认，开始任务」', Boolean(newBtn), buttonLabels(newHostNode))
+
+    // B2 组件层（关键，D-71 修法B）：真正点旧宿主那个按钮，验证「它接的是复制 handler，不是开工 handler」。
+    // ⚠️ 不能只断言「不写 runs」——那测的是 runConfirmTask 的 !hasSessions 保护，
+    //    即使 onClick 接错成 confirmStartTask 也会全绿（老严实测反例5）。
+    //    也不能比引用——每次渲染都是新闭包，引用恒不等。
+    //    这里比 handler 上的 __handlerKind 标记：接错 handler，标记就不对。
+    {
+      const clickRunCalls = []
+      const clickWbCalls = []
+      let clickCopied = ''
+      const savedNav = globalThis.navigator
+      globalThis.navigator = { clipboard: { writeText: async (t) => { clickCopied = t } } }
+      let oldKind
+      let newKind
+      try {
+        const clickNode = renderDetail(
+          { 0: { text: '旧宿主要复制的内容', level: null, reason: '' }, 1: '旧宿主要复制的内容' },
+          {
+            service: {}, // 无 sessions
+            settings: { projectDir: 'D:\\proj' },
+            onUpdateRun: async (...a) => { clickRunCalls.push(a) },
+            writeBack: async (...a) => { clickWbCalls.push(a) },
+          },
+          'DetailView（T2-09 点旧宿主按钮）',
+        )
+        const btn = findButton(clickNode, '复制指令')
+        oldKind = btn.props.onClick.__handlerKind
+        await btn.props.onClick()
+        // 新宿主按钮的 handler 标记（对照）
+        const newHostNode2 = renderDetail({ 0: { text: 'x', level: null, reason: '' }, 1: 'x' }, { service: makeStub().service }, 'DetailView（T2-09 新宿主标记）')
+        newKind = findButton(newHostNode2, '确认，开始任务').props.onClick.__handlerKind
+      } finally {
+        if (savedNav === undefined) delete globalThis.navigator
+        else globalThis.navigator = savedNav
+      }
+      // D-71 核心断言：旧宿主按钮接的是 copy handler（不是 confirm handler）
+      check('T2-09 B2：旧宿主按钮接的是复制 handler（__handlerKind=copy）', oldKind === 'copy', { oldKind })
+      check('T2-09 B2：新宿主按钮接的是开工 handler（__handlerKind=confirm）', newKind === 'confirm', { newKind })
+      // 行为兜底：真点下去只复制、不写 runs、不回写飞书
+      check('T2-09 B2：点旧宿主按钮只复制（复制到内容）', clickCopied === '旧宿主要复制的内容', clickCopied)
+      check('T2-09 B2：点旧宿主按钮不写 runs', clickRunCalls.length === 0, clickRunCalls)
+      check('T2-09 B2：点旧宿主按钮不回写飞书', clickWbCalls.length === 0, clickWbCalls)
+    }
+  }
+
+  /* T2-10：弹窗**静态渲染**（注入状态）—— 关闭态不渲染出口按钮、不写 runs
+   *
+   * ⚠️ D-72：本用例是**静态渲染**，不是交互测试。桩 React 的 setState 是空函数（`() => {}`），
+   *    这里靠注入 useState 初始值来渲染「关闭态」和「打开态」。
+   *    **未覆盖**：真实点击开/关弹窗、编辑 textarea、按钮禁用态切换 —— 这些交互需人工或 E2E 测。
+   *    标题已按此修正，避免读起来像「交互已测」。 */
+  {
+    // 关闭态（taskDialog=null）：不渲染任何出口按钮，自然不会触发发送
+    const closedNode = renderDetail({}, {}, 'DetailView（T2-10 关闭态静态渲染）')
+    const closedText = collectText(closedNode).join(' ')
+    check('T2-10 静态渲染（关闭态）：不渲染「确认，开始任务」', !closedText.includes('确认，开始任务'), closedText.slice(0, 160))
+    check('T2-10 静态渲染（关闭态）：不渲染「发到当前对话」', !closedText.includes('发到当前对话'), closedText.slice(0, 160))
+    // 关闭态渲染不产生 runs：对比渲染前后 /runs 条数不变
+    const before = await call('GET', '/runs')
+    const countBefore = (before.json?.items ?? []).length
+    renderDetail({}, {}, 'DetailView（T2-10 关闭态不写 runs）')
+    const after = await call('GET', '/runs')
+    check('T2-10 静态渲染（关闭态）不写 /runs（条数不变）', (after.json?.items ?? []).length === countBefore, { countBefore, countAfter: (after.json?.items ?? []).length })
+  }
+}
+
+/* --------------------- [18] 需求1：模块级指令模板 + 预览（T1-01~T1-08） */
+
+console.log('\n[18] 需求1：模块级指令模板 + 预览')
+
+{
+  const renderTpl = pure.renderInstructionTemplate
+  const build = pure.buildInstruction
+  check('T1-00 renderInstructionTemplate 已导出到 __pure', typeof renderTpl === 'function', typeof renderTpl)
+
+  const tplItem = {
+    id: 'rec-t1', title: '技能标签支持 Excel 批量导入', code: 'PR-1', status: '待开发',
+    owner: '陈辉', priority: 'P0', rawRequirement: '优化导入性能', design: '用流式解析',
+    fields: { 状态: '待开发', 需求标题: '技能标签支持 Excel 批量导入', 优先级: 'P0', 备注: '额外字段' },
+  }
+  const tplSettings = { projectDir: 'D:\\workspace\\demo' }
+  const tplSkills = { items: [{ name: 'feature-dev' }, { name: 'code-review' }] }
+
+  /* T1-01：模块未配模板 → 输出与 buildInstruction 逐字节一致 */
+  {
+    const expected = build(tplItem, tplSettings, tplSkills, null)
+    const gotEmpty = renderTpl(tplItem, tplSettings, tplSkills, null, '')
+    const gotUndef = renderTpl(tplItem, tplSettings, tplSkills, null, undefined)
+    const gotBlank = renderTpl(tplItem, tplSettings, tplSkills, null, '   \n  ')
+    check('T1-01 未配模板（空串）与 buildInstruction 逐字节一致', gotEmpty === expected, { eq: gotEmpty === expected })
+    check('T1-01 未配模板（undefined）逐字节一致', gotUndef === expected, { eq: gotUndef === expected })
+    check('T1-01 未配模板（纯空白）逐字节一致', gotBlank === expected, { eq: gotBlank === expected })
+  }
+
+  /* T1-02：配了模板 → 以 /agent-teams\n\n 开头，占位符被真实值替换 */
+  {
+    const tpl = '需求：{{title}}（{{code}}）\n负责人：{{owner}}\n目录：{{projectDir}}'
+    const out = renderTpl(tplItem, tplSettings, tplSkills, null, tpl)
+    check('T1-02 配了模板：以 /agent-teams\\n\\n 开头', out.startsWith('/agent-teams\n\n'), JSON.stringify(out.slice(0, 20)))
+    check('T1-02 配了模板：{{title}} 被替换为真实标题', out.includes('技能标签支持 Excel 批量导入'), out)
+    check('T1-02 配了模板：{{code}}/{{owner}}/{{projectDir}} 均被替换', out.includes('PR-1') && out.includes('陈辉') && out.includes('D:\\workspace\\demo'), out)
+    check('T1-02 配了模板：不再残留 {{title}} 原文', !out.includes('{{title}}'), out)
+  }
+
+  /* T1-03：模板含 {{defaultBody}} → 被完整默认正文替换 */
+  {
+    const defaultBody = build(tplItem, tplSettings, tplSkills, null).replace(/^\/agent-teams\s*\n+/, '')
+    const out = renderTpl(tplItem, tplSettings, tplSkills, null, '开头一句\n\n{{defaultBody}}\n\n结尾一句')
+    check('T1-03 {{defaultBody}} 被完整默认正文替换', out.includes(defaultBody), { hasBody: out.includes(defaultBody) })
+    check('T1-03 {{defaultBody}} 前后自定义文字保留', out.includes('开头一句') && out.includes('结尾一句'), out.slice(0, 60))
+    // defaultBody 是成品：里面若出现 {{...}} 字样不再被二次替换（构造一个含 {{title}} 字样的 item）
+    const trickyItem = { ...tplItem, rawRequirement: '正文里写了 {{title}} 这个字样' }
+    const out2 = renderTpl(trickyItem, tplSettings, tplSkills, null, '{{defaultBody}}')
+    check('T1-03 defaultBody 内的 {{title}} 字样不被二次替换', out2.includes('正文里写了 {{title}} 这个字样'), out2.includes('正文里写了 {{title}} 这个字样'))
+  }
+
+  /* T1-04：未知占位符 → 原样保留 */
+  {
+    const out = renderTpl(tplItem, tplSettings, tplSkills, null, '已知：{{title}} 未知：{{nope}}')
+    check('T1-04 未知占位符 {{nope}} 原样保留', out.includes('{{nope}}'), out)
+    check('T1-04 已知占位符仍被替换', out.includes('技能标签支持 Excel 批量导入') && !out.includes('{{title}}'), out)
+  }
+
+  /* T1-05：模板存盘往返 → 保存后 GET /view，instructionTemplate 原样读回（走真实 writeView→sanitizeModule） */
+  {
+    const tpl = '自定义模板：{{title}} / {{code}}'
+    const before = await call('GET', '/view')
+    const beforeModules = before.json?.view?.modules ?? []
+    // 造一个带 instructionTemplate 的模块
+    const modKey = 't1-module'
+    const nextModules = [...beforeModules, { key: modKey, tableKey: 'requirement:demo-project', title: 'T1 模块', view: 'list', instructionTemplate: tpl }]
+    const saved = await call('POST', '/view', { modules: nextModules })
+    check('T1-05 保存模板 POST /view 成功', Boolean(saved.json?.view), saved.status)
+    const after = await call('GET', '/view')
+    const got = (after.json?.view?.modules ?? []).find((m) => m.key === modKey)
+    check('T1-05 存盘往返：instructionTemplate 原样读回', got?.instructionTemplate === tpl, { got: got?.instructionTemplate })
+    // 清理：把模块删掉，避免影响后续
+    const clean = (after.json?.view?.modules ?? []).filter((m) => m.key !== modKey)
+    await call('POST', '/view', { modules: clean })
+  }
+
+  /* T1-05b：超长模板 → 保存后截断到 8000（sanitizeModule 白名单 + slice） */
+  {
+    const longTpl = 'A'.repeat(12000)
+    const before = await call('GET', '/view')
+    const beforeModules = before.json?.view?.modules ?? []
+    const modKey = 't1-long'
+    await call('POST', '/view', { modules: [...beforeModules, { key: modKey, tableKey: 'requirement:demo-project', title: 'T1 长模板', view: 'list', instructionTemplate: longTpl }] })
+    const after = await call('GET', '/view')
+    const got = (after.json?.view?.modules ?? []).find((m) => m.key === modKey)
+    check('T1-08 超长模板保存后截断到 8000 字', got?.instructionTemplate?.length === 8000, { len: got?.instructionTemplate?.length })
+    const clean = (after.json?.view?.modules ?? []).filter((m) => m.key !== modKey)
+    await call('POST', '/view', { modules: clean })
+  }
+
+  /* T1-06：清空模板 → 回到默认输出（T1-01 行为） */
+  {
+    const expected = build(tplItem, tplSettings, tplSkills, null)
+    const out = renderTpl(tplItem, tplSettings, tplSkills, null, '')
+    check('T1-06 清空模板回到默认输出', out === expected, { eq: out === expected })
+  }
+
+  /* T1-07：预览 —— 弹窗改模板，右侧预览静态渲染出结果（组件层静态渲染）
+   *
+   * ⚠️ D-73：本用例是**静态渲染**，不是交互测试。桩 React 的 setState 是空函数，
+   *    靠注入 useState 初始值渲染「模板编辑面板打开」的状态。
+   *    **未覆盖**：真实点击「插入默认指令正文」/ 点 chips 插入 / 预览随输入实时更新 ——
+   *    这些交互链路改由 T1-09~T1-12 在纯函数层直测（见下），真实 UI 交互仍需人工或 E2E。 */
+  {
+    const tplDraft = '预览测试：{{title}}'
+    const node = withInjectedState(
+      // tplOpen 是第 3 个 useState（taskDialog=0, taskDraft=1, taskBusy=2, tplOpen=3, tplDraft=4, tplBusy=5）
+      { 3: true, 4: tplDraft },
+      () => renderComponent('DetailView', {
+        item: tplItem, settings: tplSettings, runs: [], instruction: '',
+        copyInstruction: () => {}, writeBack: () => {}, chooseDirectory: () => {},
+        onUpdateRun: () => {}, onClose: () => {}, setToast: () => {},
+        service: {}, module: { key: 't1-module', title: 'T1 模块' }, saveModules: async () => ({}),
+      }, 'DetailView（T1-07 模板编辑）'),
+    )
+    const allText = collectText(node).join(' ')
+    check('T1-07 模板编辑面板渲染出「实时预览」', allText.includes('实时预览'), allText.slice(0, 120))
+    check('T1-07 预览区渲染出模板渲染结果（含真实标题）', allText.includes('预览测试：技能标签支持 Excel 批量导入'), allText.slice(0, 300))
+    const btns = collectByType(node, 'button').map((b) => collectText(b).join(''))
+    check('T1-07 有「插入默认指令正文」按钮', btns.some((t) => t.includes('插入默认指令正文')), btns)
+    check('T1-07 有占位符速查 chips（{{title}}）', btns.some((t) => t.includes('{{title}}')), btns)
+    check('T1-07 有「只插入正文；/agent-teams 由系统自动加」灰字提示', allText.includes('只插入正文') && allText.includes('系统自动加'), allText.slice(0, 400))
+  }
+
+  /* ===== D-74 修复验证：前缀去重（纯函数层直测「点插入→保存→渲染」链路）===== */
+  const strip = pure.stripAgentTeamsPrefix
+  check('T1-09 stripAgentTeamsPrefix 已导出到 __pure', typeof strip === 'function', typeof strip)
+
+  /* T1-09：点「插入默认指令正文」→ 草稿 → 渲染，/agent-teams 只出现 1 次（D-74 核心证明）
+   * 直测 buildTemplateDraft（insertDefaultBody 的核心逻辑）—— 这样 insertDefaultBody 若改回塞完整 full，当场就红。 */
+  {
+    const buildDraft = pure.buildTemplateDraft
+    check('T1-09 buildTemplateDraft 已导出到 __pure', typeof buildDraft === 'function', typeof buildDraft)
+    const draft = buildDraft(tplItem, tplSettings, tplSkills, null) // 模拟点「插入默认指令正文」后的模板草稿
+    check('T1-09 点插入正文后：草稿不含 /agent-teams', !/\/agent-teams/i.test(draft), draft.slice(0, 60))
+    const rendered = renderTpl(tplItem, tplSettings, tplSkills, null, draft)
+    const count = (rendered.match(/\/agent-teams/gi) || []).length
+    check('T1-09 点插入→保存→渲染：/agent-teams 只出现 1 次', count === 1, { count, head: rendered.slice(0, 40) })
+    check('T1-09 渲染结果以 /agent-teams\\n\\n 开头', rendered.startsWith('/agent-teams\n\n'), JSON.stringify(rendered.slice(0, 20)))
+  }
+
+  /* T1-10：模板开头手写 /agent-teams → 渲染后仍只 1 次（被剥掉后系统补） */
+  {
+    const rendered = renderTpl(tplItem, tplSettings, tplSkills, null, '/agent-teams\n\n需求：{{title}}')
+    const count = (rendered.match(/\/agent-teams/gi) || []).length
+    check('T1-10 模板开头手写前缀 → 渲染后只 1 次', count === 1, { count, head: rendered.slice(0, 40) })
+    // 大小写不敏感：/Agent-Teams 也要剥
+    const rendered2 = renderTpl(tplItem, tplSettings, tplSkills, null, '/Agent-Teams\n需求：{{title}}')
+    check('T1-10 大小写不敏感：/Agent-Teams 也被剥', (rendered2.match(/\/agent-teams/gi) || []).length === 1, { count: (rendered2.match(/\/agent-teams/gi) || []).length })
+  }
+
+  /* T1-11：正文中间写 /agent-teams → 原样保留（不被误剥） */
+  {
+    const rendered = renderTpl(tplItem, tplSettings, tplSkills, null, '这条需求要用 /agent-teams 流程走')
+    check('T1-11 正文中间的 /agent-teams 原样保留', rendered.includes('这条需求要用 /agent-teams 流程走'), rendered)
+    // 开头的被剥、中间的保留：总共 1（系统前缀）+ 1（正文中间）= 2
+    const rendered2 = renderTpl(tplItem, tplSettings, tplSkills, null, '/agent-teams\n这条需求要用 /agent-teams 流程走')
+    check('T1-11 开头剥+中间留：总数=2（前缀1+正文1）', (rendered2.match(/\/agent-teams/gi) || []).length === 2, { count: (rendered2.match(/\/agent-teams/gi) || []).length })
+  }
+
+  /* T1-12：模板为空 → 与 buildInstruction 逐字节一致（T1-01 不回归，方案A 后仍成立） */
+  {
+    const expected = build(tplItem, tplSettings, tplSkills, null)
+    check('T1-12 空模板仍与 buildInstruction 逐字节一致', renderTpl(tplItem, tplSettings, tplSkills, null, '') === expected, { eq: renderTpl(tplItem, tplSettings, tplSkills, null, '') === expected })
+  }
+
+  /* ===== D-76 修复验证：saveTemplate 持久化链路（纯函数 + 执行函数体）===== */
+  const computeNext = pure.computeNextModules
+  check('T1-13 computeNextModules 已导出到 __pure', typeof computeNext === 'function', typeof computeNext)
+
+  /* T1-13：computeNextModules 正确改写目标模块、不动其它模块 */
+  {
+    const current = [
+      { key: 'm1', title: '模块1', tableKey: 't1' },
+      { key: 'm2', title: '模块2', tableKey: 't2', instructionTemplate: '旧模板' },
+      { key: 'm3', title: '模块3', tableKey: 't3' },
+    ]
+    const next = computeNext(current, 'm2', '新模板 {{title}}')
+    check('T1-13 目标模块 instructionTemplate 被写入', next.find((m) => m.key === 'm2')?.instructionTemplate === '新模板 {{title}}', next)
+    check('T1-13 其它模块原样不动', JSON.stringify(next.find((m) => m.key === 'm1')) === JSON.stringify(current[0]) && JSON.stringify(next.find((m) => m.key === 'm3')) === JSON.stringify(current[2]), next)
+    check('T1-13 不改原数组（不可变）', current.find((m) => m.key === 'm2').instructionTemplate === '旧模板', current)
+    // 清空 → 删字段
+    const cleared = computeNext(current, 'm2', '')
+    check('T1-13 清空模板 → 删掉 instructionTemplate 字段', !('instructionTemplate' in cleared.find((m) => m.key === 'm2')), cleared.find((m) => m.key === 'm2'))
+    // 目标模块不存在 → 原样返回
+    const noop = computeNext(current, 'nope', 'x')
+    check('T1-13 目标模块不存在 → 数组内容不变', JSON.stringify(noop) === JSON.stringify(current), noop)
+  }
+
+  /* T1-14：执行 saveTemplate 函数体（D-77 核心）—— 点「保存模板」必须真的调 saveModules，
+   * 且不再抛 ReferenceError（view 未定义）。这是 D-76 的直接回归防线。 */
+  {
+    let savedPatch = null
+    let toastMsg = ''
+    const allModules = [
+      { key: 't1-module', title: 'T1 模块', tableKey: 'requirement:demo-project', view: 'list' },
+      { key: 'other', title: '别的模块', tableKey: 'requirement:demo-project', view: 'list' },
+    ]
+    const node = withInjectedState(
+      // tplOpen=3, tplDraft=4, tplBusy=5
+      { 3: true, 4: '保存测试 {{title}}' },
+      () => renderComponent('DetailView', {
+        item: tplItem, settings: tplSettings, runs: [], instruction: '',
+        copyInstruction: () => {}, writeBack: () => {}, chooseDirectory: () => {},
+        onUpdateRun: () => {}, onClose: () => {}, setToast: (m) => { toastMsg = m },
+        service: {}, module: { key: 't1-module', title: 'T1 模块' },
+        saveModules: async (patch) => { savedPatch = patch; return { view: { modules: patch.modules } } },
+        allModules,
+      }, 'DetailView（T1-14 执行 saveTemplate）'),
+    )
+    const saveBtn = collectByType(node, 'button').find((b) => collectText(b).join('').includes('保存模板'))
+    check('T1-14 找到「保存模板」按钮', Boolean(saveBtn), collectByType(node, 'button').map((b) => collectText(b).join('')))
+    await saveBtn.props.onClick()
+    check('T1-14 点保存后 saveModules 被调用（不再 ReferenceError 吞掉）', savedPatch !== null, { savedPatch })
+    check('T1-14 saveModules 收到全量 modules 且目标模块写入模板', savedPatch?.modules?.find((m) => m.key === 't1-module')?.instructionTemplate === '保存测试 {{title}}', savedPatch?.modules)
+    check('T1-14 其它模块未被误改', savedPatch?.modules?.find((m) => m.key === 'other')?.instructionTemplate === undefined, savedPatch?.modules)
+    check('T1-14 保存成功 toast 提示（不是「保存失败」）', toastMsg.includes('已保存') && !toastMsg.includes('失败'), toastMsg)
+  }
+
+  /* T1-15：超长模板执行 saveTemplate → 截断到 8000 + toast 提示（D-76 修复后的真实链路） */
+  {
+    let savedPatch = null
+    let toastMsg = ''
+    const allModules = [{ key: 't1-module', title: 'T1 模块', tableKey: 'requirement:demo-project', view: 'list' }]
+    const node = withInjectedState(
+      { 3: true, 4: 'A'.repeat(12000) },
+      () => renderComponent('DetailView', {
+        item: tplItem, settings: tplSettings, runs: [], instruction: '',
+        copyInstruction: () => {}, writeBack: () => {}, chooseDirectory: () => {},
+        onUpdateRun: () => {}, onClose: () => {}, setToast: (m) => { toastMsg = m },
+        service: {}, module: { key: 't1-module', title: 'T1 模块' },
+        saveModules: async (patch) => { savedPatch = patch; return { view: { modules: patch.modules } } },
+        allModules,
+      }, 'DetailView（T1-15 超长保存）'),
+    )
+    const saveBtn = collectByType(node, 'button').find((b) => collectText(b).join('').includes('保存模板'))
+    await saveBtn.props.onClick()
+    check('T1-15 超长模板保存后写入的是 8000 字', savedPatch?.modules?.find((m) => m.key === 't1-module')?.instructionTemplate?.length === 8000, { len: savedPatch?.modules?.find((m) => m.key === 't1-module')?.instructionTemplate?.length })
+    check('T1-15 超长保存 toast 提示截断', toastMsg.includes('8000'), toastMsg)
+  }
+}
+
+/* --------------------- [19] 需求3：隐藏飞书文档模块（showDocsModule）（T3-01~T3-07） */
+
+console.log('\n[19] 需求3：隐藏飞书文档模块（showDocsModule）')
+
+{
+  // T3-01（服务端缺省，D-75）：必须造一个**真正的老用户 view.json**——文件存在、但**没有 showDocsModule 字段**。
+  // 关键：不能用 POST /view 来造（那会走 writeView 把 showDocsModule:false 显式写进文件，
+  // 于是 GET 读到的是「显式 false」而不是「缺省」，readView 的 try 分支缺省语义根本没被覆盖）。
+  // 所以这里用 fs 直接写一个不含该字段的 view.json，再 GET 断言 === false。
+  {
+    await writeFile(join(root, 'view.json'), `${JSON.stringify({ modules: [], tables: {}, railWidth: 168 }, null, 2)}\n`, 'utf8')
+    const v0 = await call('GET', '/view')
+    check('T3-01 readView 缺省 showDocsModule=false（真老用户 view.json 无此字段也隐藏）', v0.json?.view?.showDocsModule === false, v0.json?.view?.showDocsModule)
+  }
+
+  // T3-01：默认隐藏 —— 全新 view（无 showDocsModule）→ rail 无「飞书文档」
+  // 用 BusinessPanel 静态渲染，注入 view（useState#3）为「无 showDocsModule」
+  const renderRail = (viewValue) =>
+    withInjectedState(
+      { 1: { configured: true, settings: { projectDir: 'D:\\workspace\\demo-project' } }, 4: viewValue },
+      () => renderComponent('BusinessPanel', { service: {}, entry: {}, active: true, conversation: null }, 'BusinessPanel（需求3 rail）'),
+    )
+  {
+    const noField = renderRail({ modules: [], tables: {} }) // 老用户 view.json：无 showDocsModule
+    const noFieldText = collectText(noField).join(' ')
+    check('T3-01 默认隐藏：view 无 showDocsModule → rail 无「飞书文档」', !noFieldText.includes('飞书文档'), noFieldText.slice(0, 160))
+    check('T3-01 默认隐藏：其它入口照常（AI 全流程/项目开发/专家）', noFieldText.includes('AI 全流程') && noFieldText.includes('项目开发') && noFieldText.includes('专家与专家团'), noFieldText.slice(0, 160))
+    const nullView = renderRail(null)
+    check('T3-01 默认隐藏：view 为 null（全新）→ rail 无「飞书文档」', !collectText(nullView).join(' ').includes('飞书文档'), collectText(nullView).join(' ').slice(0, 160))
+  }
+
+  // T3-03：可恢复 —— view.showDocsModule === true → rail 重新出现「飞书文档」
+  {
+    const shown = renderRail({ modules: [], tables: {}, showDocsModule: true })
+    const shownText = collectText(shown).join(' ')
+    check('T3-03 可恢复：showDocsModule=true → rail 出现「飞书文档」', shownText.includes('飞书文档'), shownText.slice(0, 160))
+  }
+
+  // T3-02：需求表模块不受影响 —— 有模块时 rail 显示该模块（与 showDocsModule 无关）
+  {
+    const withModule = renderRail({ modules: [{ key: 'm1', tableKey: 'requirement:demo-project', title: '开发需求模块', view: 'list' }], tables: {} })
+    check('T3-02 需求表模块照常显示（showDocsModule 缺省也不影响）', collectText(withModule).join(' ').includes('开发需求模块'), collectText(withModule).join(' ').slice(0, 200))
+  }
+
+  // T3-04：配置保留 —— 隐藏前后 settings 的 larkCli/baseToken/tableId 不变
+  {
+    await call('POST', '/settings', { baseInput: 'BASE_TOKEN_X TABLE_ID_Y', larkCli: 'lark-cli.cmd' })
+    const before = await call('GET', '/settings')
+    const b = before.json?.settings ?? before.json ?? {}
+    // 切换 showDocsModule（写 view，不碰 settings）
+    await call('POST', '/view', { showDocsModule: true })
+    await call('POST', '/view', { showDocsModule: false })
+    const after = await call('GET', '/settings')
+    const a = after.json?.settings ?? after.json ?? {}
+    check('T3-04 配置保留：baseToken 不变', a.baseToken === b.baseToken, { before: b.baseToken, after: a.baseToken })
+    check('T3-04 配置保留：tableId 不变', a.tableId === b.tableId, { before: b.tableId, after: a.tableId })
+    check('T3-04 配置保留：larkCli 不变', a.larkCli === b.larkCli, { before: b.larkCli, after: a.larkCli })
+  }
+
+  // T3-07：路由仍可用 —— 隐藏状态下直接调 /docs 返回 200
+  {
+    await call('POST', '/view', { showDocsModule: false }) // 确保隐藏
+    const docsRes = await call('GET', '/docs')
+    check('T3-07 隐藏状态下 /docs 路由仍返回 200', docsRes.status === 200, docsRes.status)
+    check('T3-07 /docs 返回 items 数组（能力保留）', Array.isArray(docsRes.json?.items), typeof docsRes.json?.items)
+  }
+
+  // T3-05：缓存保留 —— 隐藏前后 config.root/docs 不删（用 /docs 读到的内容间接证明目录仍在）
+  {
+    const beforeDocs = await call('GET', '/docs')
+    await call('POST', '/view', { showDocsModule: false })
+    const afterDocs = await call('GET', '/docs')
+    check('T3-05 缓存保留：隐藏前后 /docs 读到的条目数一致', (beforeDocs.json?.items ?? []).length === (afterDocs.json?.items ?? []).length, { before: (beforeDocs.json?.items ?? []).length, after: (afterDocs.json?.items ?? []).length })
+  }
+
+  // T3-06：停在 docs 时隐藏 → 自动回落总览（activeEntry 兜底 + effect 校正）
+  // 组件层：注入 active='docs'（useState#7）+ view 无 showDocsModule → 渲染总览，不白屏
+  {
+    const stuck = withInjectedState(
+      { 1: { configured: true, settings: { projectDir: 'D:\\workspace\\demo-project' } }, 4: { modules: [], tables: {} }, 8: 'docs' },
+      () => renderComponent('BusinessPanel', { service: {}, entry: {}, active: true, conversation: null }, 'BusinessPanel（需求3 停在 docs 但已隐藏）'),
+    )
+    const stuckText = collectText(stuck).join(' ')
+    // 不白屏：有内容（总览标题或其它），且不渲染 docs 模块内容
+    check('T3-06 停在 docs 时隐藏：不白屏（有内容渲染）', stuckText.length > 20, stuckText.slice(0, 120))
+    check('T3-06 停在 docs 时隐藏：回落到总览（rail 无飞书文档）', !stuckText.includes('飞书文档'), stuckText.slice(0, 160))
+  }
+
+  // T3-06b：view 层写入往返 —— writeView 能写 true/false 并读回
+  {
+    await call('POST', '/view', { showDocsModule: true })
+    const v1 = await call('GET', '/view')
+    check('T3-03 writeView 写 showDocsModule=true 后读回 true', v1.json?.view?.showDocsModule === true, v1.json?.view?.showDocsModule)
+    await call('POST', '/view', { showDocsModule: false })
+    const v2 = await call('GET', '/view')
+    check('T3-01 写回 false 后读回 false', v2.json?.view?.showDocsModule === false, v2.json?.view?.showDocsModule)
+  }
+
+  // T3-08：规格收紧 —— readView 用 `=== true` 严格判定，脏数据（字符串 "false"）不误判为显示
+  {
+    // 脏数据：文件里是字符串 "false" → Boolean("false") 会误判 true，=== true 应判 false
+    await writeFile(join(root, 'view.json'), `${JSON.stringify({ modules: [], tables: {}, showDocsModule: 'false' }, null, 2)}\n`, 'utf8')
+    const dirty = await call('GET', '/view')
+    check('T3-08 脏数据 "false"（字符串）→ 读回 === true 为假 → 隐藏', dirty.json?.view?.showDocsModule === false, dirty.json?.view?.showDocsModule)
+
+    // 布尔 true → 显示
+    await writeFile(join(root, 'view.json'), `${JSON.stringify({ modules: [], tables: {}, showDocsModule: true }, null, 2)}\n`, 'utf8')
+    const truthy = await call('GET', '/view')
+    check('T3-08 布尔 true → 读回 true → 显示', truthy.json?.view?.showDocsModule === true, truthy.json?.view?.showDocsModule)
+
+    // 无字段 → 隐藏（缺省 false）
+    await writeFile(join(root, 'view.json'), `${JSON.stringify({ modules: [], tables: {} }, null, 2)}\n`, 'utf8')
+    const absent = await call('GET', '/view')
+    check('T3-08 无字段 → 读回 false → 隐藏', absent.json?.view?.showDocsModule === false, absent.json?.view?.showDocsModule)
+
+    // writeView 写非 boolean（字符串 "false"）→ 不落盘、读回仍为 false（不能变 true）
+    await writeFile(join(root, 'view.json'), `${JSON.stringify({ modules: [], tables: {}, showDocsModule: false }, null, 2)}\n`, 'utf8')
+    await call('POST', '/view', { showDocsModule: 'false' })
+    const afterBadWrite = await call('GET', '/view')
+    check('T3-08 writeView 写字符串 "false" 不落盘、读回仍 false（写入端白名单过滤）', afterBadWrite.json?.view?.showDocsModule === false, afterBadWrite.json?.view?.showDocsModule)
+  }
+
+  // T3-09（D-76）：设置页「显示飞书文档模块」开关静态渲染 —— 注入 showDocsModule 看 checkbox.checked
+  // ⚠️ 未覆盖：真实点击 checkbox → onToggleDocsModule → saveGlobalView 的交互链路（需人工/E2E）。
+  //    这里只验证「开关按 showDocsModule 正确渲染勾选态」+「文案存在」。
+  {
+    const renderSettings = (docsFlag) =>
+      withInjectedState(
+        { 0: null, 1: null, 2: [] }, // remoteSource/link/tableId 等前置 useState 兜底
+        () => renderComponent('SettingsView', {
+          settings: { projectDir: 'D:\\workspace\\demo-project' },
+          sources: { sources: [] },
+          onSave: async () => {},
+          showDocsModule: docsFlag,
+          onToggleDocsModule: () => {},
+        }, 'SettingsView（需求3 界面开关）'),
+      )
+    const off = renderSettings(false)
+    const offText = collectText(off).join(' ')
+    check('T3-09 设置页有「界面」小节 + 「显示飞书文档模块」文案', offText.includes('界面') && offText.includes('显示飞书文档模块'), offText.slice(0, 200))
+    // 按文案定位 docs 开关（SettingsView 里还有 flowTeamMode 等其它 checkbox，不能取第一个）
+    const findDocsCheckbox = (node) => {
+      const labels = collectByType(node, 'label')
+      const docsLabel = labels.find((l) => collectText(l).join('').includes('显示飞书文档模块'))
+      return docsLabel ? collectByType(docsLabel, 'input').find((n) => n.props?.type === 'checkbox') : null
+    }
+    const offCheckbox = findDocsCheckbox(off)
+    check('T3-09 开关默认未勾选（showDocsModule=false）', offCheckbox && offCheckbox.props?.checked === false, offCheckbox?.props?.checked)
+    const on = renderSettings(true)
+    const onCheckbox = findDocsCheckbox(on)
+    check('T3-09 showDocsModule=true 时开关勾选', onCheckbox && onCheckbox.props?.checked === true, onCheckbox?.props?.checked)
+  }
 }
 
 await rm(root, { recursive: true, force: true })
