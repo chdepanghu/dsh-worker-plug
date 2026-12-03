@@ -12,6 +12,8 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { homedir, tmpdir } from 'node:os'
 import { readFile, mkdir, readdir, rm, stat, writeFile, appendFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
@@ -276,6 +278,9 @@ const DEFAULT_VIEW = {
   // 用独立布尔字段而不是 hiddenModules：hiddenModules 语义是「用户主动隐藏了什么」，
   // 用它表达默认隐藏需要往老文件写 'docs'（迁移写盘），且恢复时语义打架。
   showDocsModule: false,
+  // t43：全局 WeKnora 同步配置。缺省 null（= 全走内置默认 DEFAULT_WENKORA_SYNC）。
+  // 老 view.json 无此字段时 resolve 全走默认，零迁移、可回退（删字段即回到无同步）。
+  weknoraSync: null,
 }
 
 /** 侧边栏宽度：只收 120~380 之间的整数，别的当默认值。 */
@@ -326,6 +331,9 @@ function sanitizeModule(item, index) {
   if (typeof item.instructionTemplate === 'string' && item.instructionTemplate.trim()) {
     out.instructionTemplate = item.instructionTemplate.slice(0, 8000)
   }
+  // 模块级 WeKnora 同步配置（t43）：{enabled, template, tags[]}，白名单——不加 writeView 会静默丢掉。
+  const weknoraSync = sanitizeWeknoraSync(item.weknoraSync)
+  if (weknoraSync) out.weknoraSync = weknoraSync
   const source = sanitizeModuleSource(item.source)
   if (source) out.source = source
   return out
@@ -494,6 +502,8 @@ async function readView(config) {
       // 严格 === true：与前端 railModules 的 `view?.showDocsModule === true` 同一真值口径，
       // 避免脏数据（字符串 "false"）被 Boolean() 误判成 true、前后端得出相反结论。
       showDocsModule: source.showDocsModule === true,
+      // t43：全局 WeKnora 同步配置（缺省 null = 全走内置默认）
+      weknoraSync: sanitizeWeknoraSync(source.weknoraSync),
     }
   } catch {
     return { ...DEFAULT_VIEW, modules: [], tables: {}, filters: [], listFields: [], cardFields: [], moduleOrder: [], hiddenModules: [], collapsedModules: [] }
@@ -529,6 +539,12 @@ async function writeView(config, patch) {
   if (patch?.railWidth !== undefined) next.railWidth = clampRailWidth(patch.railWidth)
   // 需求3：显示/隐藏飞书文档模块开关
   if (typeof patch?.showDocsModule === 'boolean') next.showDocsModule = patch.showDocsModule
+  // t43：全局 WeKnora 同步配置。显式 null = 清空回内置默认；对象 = 收敛后写入。
+  if (patch?.weknoraSync === null) next.weknoraSync = null
+  else if (patch?.weknoraSync !== undefined) {
+    const clean = sanitizeWeknoraSync(patch.weknoraSync)
+    if (clean) next.weknoraSync = clean
+  }
   next.updatedAt = new Date().toISOString()
   await mkdir(dirname(viewFile(config)), { recursive: true })
   await writeFile(viewFile(config), `${JSON.stringify(next, null, 2)}\n`, 'utf8')
@@ -570,6 +586,229 @@ async function loadSinoConfig(projectDir) {
   const config = await readProjectJson(path)
   if (!config || config.workbench?.enabled === false) return null
   return { path, config }
+}
+
+/* ------------------------------------------------ WeKnora 知识同步（t43 后端） */
+
+/**
+ * 内置默认同步配置（最底层兜底）。三层 resolve：内置默认 > 全局(view.weknoraSync) > 模块级(modules[].weknoraSync)。
+ * 模板用「详细版 B」：Markdown 标题 + 需求概述/详细设计/评审/测试/影响面/来源清单。
+ * 标签默认四维 项目/类型/阶段/状态，是「key:value」字符串数组。
+ */
+export const DEFAULT_WENKORA_SYNC = {
+  enabled: false,
+  template: `# 【开发过程】{需求标题}（{需求编号}）
+
+> 项目：{项目名} ｜ 需求编号：{需求编号} ｜ 负责人：{负责人}
+> 流程类型：{流程类型} ｜ 需求类型：{需求类型} ｜ 优先级：{优先级}
+> 生成时间：{时间} ｜ 来源：工作台开发过程记录
+
+## 一、需求概述
+{原始需求}
+
+### 目标
+{目标}
+
+### 非目标
+{非目标}
+
+## 二、详细设计要点
+{详细设计}
+
+## 三、评审结论
+{评审结论}
+
+## 四、测试与验证
+{测试结论}
+
+## 五、影响面与回滚
+{影响面}
+
+## 六、来源清单
+- [需求] {需求编号} · {需求标题}
+- [设计] {设计文档}`,
+  tags: ['项目:{项目名}', '类型:开发', '阶段:完成', '状态:已归档'],
+}
+
+/** 把一段同步配置（可能是脏数据）收敛成 {enabled, template, tags} 的干净形态。 */
+export function sanitizeWeknoraSync(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out = {}
+  if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled
+  if (typeof raw.template === 'string') out.template = raw.template.slice(0, 8000)
+  if (Array.isArray(raw.tags)) out.tags = asStringArray(raw.tags).map((tag) => tag.trim()).filter(Boolean).slice(0, 64)
+  return Object.keys(out).length ? out : null
+}
+
+/**
+ * 三层 nullish 合并：模块级 > 全局 > 内置默认。逐字段取第一个「有值」的。
+ * 纯函数，可直测。返回 { enabled, template, tags }。
+ */
+export function resolveWeknoraSync(moduleSync, globalSync, defaults = DEFAULT_WENKORA_SYNC) {
+  const mod = moduleSync && typeof moduleSync === 'object' ? moduleSync : {}
+  const glob = globalSync && typeof globalSync === 'object' ? globalSync : {}
+  const base = defaults && typeof defaults === 'object' ? defaults : {}
+  const pick = (key, fallback) => {
+    if (mod[key] !== undefined && mod[key] !== null) return mod[key]
+    if (glob[key] !== undefined && glob[key] !== null) return glob[key]
+    if (base[key] !== undefined && base[key] !== null) return base[key]
+    return fallback
+  }
+  return {
+    enabled: pick('enabled', false) === true,
+    template: String(pick('template', '') ?? ''),
+    tags: Array.isArray(pick('tags', [])) ? asStringArray(pick('tags', [])) : [],
+  }
+}
+
+/**
+ * 渲染同步模板：把 {占位符} 替换成 ctx 里的值，缺值渲染为空串（不报错、不残留占位符）。
+ * 纯函数，可直测。占位符形如 {需求标题}（中文/字母数字），不匹配 {{...}} 那种双花括号。
+ */
+export function renderSyncTemplate(template, ctx) {
+  const tpl = String(template ?? '')
+  const data = ctx && typeof ctx === 'object' ? ctx : {}
+  return tpl.replace(/\{([^{}\s]+)\}/g, (match, key) => {
+    const value = data[key]
+    if (value === undefined || value === null) return ''
+    return String(value)
+  })
+}
+
+/** 把标签数组拼成可检索的 title 前缀 + 正文 front-matter tags 行。 */
+export function weknoraTagsToFrontMatter(tags) {
+  const list = Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean) : []
+  const titlePrefix = list.length ? `[${list.join('][')}] ` : ''
+  const frontMatter = list.length ? `tags: ${list.map((t) => `"${t.replace(/"/g, '\\"')}"`).join(', ')}\n` : ''
+  return { titlePrefix, frontMatter }
+}
+
+/**
+ * 统一 HTTP 请求封装：优先用全局 fetch（Node 18+ 内置），没有则回退 node:http/https。
+ * 返回 { ok, status, json, text, error }。响应体统一用 text() 再 JSON.parse（兼容测试里的 fetch 桩）。
+ * 超时用 AbortSignal.timeout（Node 16.20 已支持）。
+ */
+async function weknoraFetch(urlString, { method = 'GET', headers = {}, body = null, timeoutMs = 15000 } = {}) {
+  const payloadText = body === null || body === undefined ? '' : (typeof body === 'string' ? body : JSON.stringify(body))
+  const finalHeaders = { accept: 'application/json', ...headers }
+  if (payloadText) finalHeaders['content-type'] = finalHeaders['content-type'] ?? 'application/json'
+  const globalFetch = typeof globalThis.fetch === 'function' ? globalThis.fetch : null
+  if (globalFetch) {
+    let signal
+    try {
+      signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined
+    } catch {
+      signal = undefined
+    }
+    try {
+      const res = await globalFetch(urlString, { method, headers: finalHeaders, body: payloadText || undefined, signal })
+      const text = await res.text()
+      let json = null
+      try {
+        json = text ? JSON.parse(text) : null
+      } catch {
+        json = null
+      }
+      return { ok: true, status: res.status ?? 0, json, text }
+    } catch (error) {
+      const name = String(error?.name ?? '')
+      const hint = name === 'TimeoutError' || name === 'AbortError'
+        ? `请求超时（${timeoutMs}ms）`
+        : String(error?.message ?? error)
+      return { ok: false, status: 0, json: null, text: '', error: hint }
+    }
+  }
+  // 回退：node:http/https（Node 16 无全局 fetch 时）
+  return new Promise((resolvePromise) => {
+    let target
+    try {
+      target = new URL(urlString)
+    } catch {
+      resolvePromise({ ok: false, status: 0, json: null, text: '', error: `地址格式不对：${urlString}` })
+      return
+    }
+    const requester = target.protocol === 'https:' ? httpsRequest : httpRequest
+    const finalHeaders2 = { ...finalHeaders }
+    if (payloadText) finalHeaders2['content-length'] = Buffer.byteLength(payloadText)
+    let settled = false
+    const done = (result) => {
+      if (settled) return
+      settled = true
+      resolvePromise(result)
+    }
+    let req
+    try {
+      req = requester(target, { method, headers: finalHeaders2 }, (res) => {
+        let text = ''
+        res.setEncoding('utf8')
+        res.on('data', (chunk) => {
+          text += chunk
+          if (text.length > 4 * 1024 * 1024) req.destroy()
+        })
+        res.on('end', () => {
+          let json = null
+          try {
+            json = text ? JSON.parse(text) : null
+          } catch {
+            json = null
+          }
+          done({ ok: true, status: res.statusCode ?? 0, json, text })
+        })
+      })
+    } catch (error) {
+      done({ ok: false, status: 0, json: null, text: '', error: `请求发不出去：${String(error?.message ?? error)}` })
+      return
+    }
+    req.setTimeout(timeoutMs, () => {
+      req.destroy()
+      done({ ok: false, status: 0, json: null, text: '', error: `请求超时（${timeoutMs}ms）` })
+    })
+    req.on('error', (error) => {
+      const code = String(error?.code ?? '')
+      const hint = code === 'ECONNREFUSED'
+        ? '连不上服务（连接被拒绝），检查 baseUrl 和端口'
+        : code === 'ENOTFOUND'
+          ? '域名解析失败，检查 baseUrl'
+          : String(error?.message ?? error)
+      done({ ok: false, status: 0, json: null, text: '', error: hint })
+    })
+    if (payloadText) req.write(payloadText)
+    req.end()
+  })
+}
+
+/**
+ * 读项目工作区 sino-skill-config.json 的 weknora 段（连接信息）。
+ * 连接信息（baseUrl/apiKey/knowledgeBaseId）只从这里读，**不进 view.json**——避免 apiKey 落进 view.json 被前端看到。
+ * apiKey 支持 WEKNORA_API_KEY 环境变量覆盖（优先级最高，便于本地/CI 不把密钥写进项目文件）。
+ */
+async function loadWeknoraConfig(projectDir) {
+  if (!projectDir) {
+    return { ok: false, error: '还没选项目目录，先在设置里选一个项目工作区', baseUrl: '', apiKey: '', knowledgeBaseId: '' }
+  }
+  const sino = await loadSinoConfig(projectDir)
+  const section = sino?.config?.weknora
+  if (!section || typeof section !== 'object' || Array.isArray(section)) {
+    return { ok: false, error: `项目里没有 WeKnora 配置（${SINO_CONFIG} 的 weknora 段）`, baseUrl: '', apiKey: '', knowledgeBaseId: '', path: sino?.path ?? join(projectDir, SINO_CONFIG) }
+  }
+  const baseUrl = String(section.baseUrl ?? '').trim().replace(/\/+$/, '')
+  const envKey = String(process.env.WEKNORA_API_KEY ?? '').trim()
+  const apiKey = envKey || String(section.apiKey ?? '').trim()
+  const knowledgeBaseId = String(section.knowledgeBaseId ?? '').trim()
+  const spaces = Array.isArray(section.spaces) ? section.spaces.map(String) : []
+  const authHeader = String(section.authHeader ?? '').trim() || 'X-API-Key'
+  const timeoutMs = Number.isSafeInteger(section.timeoutMs) && section.timeoutMs > 0 ? section.timeoutMs : 15000
+  if (!baseUrl) return { ok: false, error: 'WeKnora 配置缺 baseUrl', baseUrl, apiKey, knowledgeBaseId, spaces, authHeader, timeoutMs, path: sino.path }
+  if (!knowledgeBaseId) return { ok: false, error: 'WeKnora 配置缺 knowledgeBaseId', baseUrl, apiKey, knowledgeBaseId, spaces, authHeader, timeoutMs, path: sino.path }
+  return { ok: true, baseUrl, apiKey, knowledgeBaseId, spaces, authHeader, timeoutMs, path: sino.path }
+}
+
+/** 把 apiKey 掩码成「前 4 位***后 2 位」，只用于展示，绝不返回明文。 */
+export function maskApiKey(key) {
+  const text = String(key ?? '')
+  if (!text) return ''
+  if (text.length <= 6) return '***'
+  return `${text.slice(0, 4)}***${text.slice(-2)}`
 }
 
 function namedSources(section, itemsKey, defaultKey) {
@@ -3004,6 +3243,78 @@ export async function listSpecFiles(config, settings) {
   return { ok: true, projectDir, items, roots }
 }
 
+/* --------------------------- OpenSpec 变更（change）级读取：供沉淀文档生成 */
+
+const OPENSPEC_CHANGES_DIR = 'openspec/changes'
+// change 目录下按优先级读取的文档（顺序即拼接顺序）。
+const OPENSPEC_DOC_ORDER = ['proposal.md', 'design.md', 'tasks.md', 'impact-analysis.md', 'delivery-report.md']
+const OPENSPEC_MAX_DOC_BYTES = 60 * 1024
+
+/** 列出项目 openspec/changes 下的变更目录（排除 archive），按修改时间倒序。 */
+export async function listOpenspecChanges(projectDir) {
+  const base = String(projectDir ?? '').trim()
+  if (!base) return { ok: false, error: '缺少项目目录', items: [] }
+  const changesDir = join(base, OPENSPEC_CHANGES_DIR)
+  if (!existsSync(changesDir)) return { ok: true, projectDir: base, dir: changesDir, exists: false, items: [] }
+  const entries = await readdir(changesDir, { withFileTypes: true }).catch(() => [])
+  const items = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const name = String(entry.name ?? '')
+    if (!name || name === 'archive' || name.startsWith('.')) continue
+    const dir = join(changesDir, name)
+    const info = await stat(dir).catch(() => null)
+    items.push({ name, dir, mtime: info ? info.mtime.toISOString() : '' })
+  }
+  items.sort((a, b) => String(b.mtime).localeCompare(String(a.mtime)))
+  return { ok: true, projectDir: base, dir: changesDir, exists: true, items }
+}
+
+/** 读一个 change 目录下的关键文档（proposal/design/tasks/…），返回拼接后的文本与各文件清单。 */
+export async function readOpenspecChange(projectDir, changeName) {
+  const base = String(projectDir ?? '').trim()
+  const name = String(changeName ?? '').trim()
+  if (!base || !name) return { ok: false, error: '缺少项目目录或变更名' }
+  // 防路径穿越：change 名只允许字母数字与 - _ .
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) return { ok: false, error: '变更名不合法' }
+  const changesDir = join(base, OPENSPEC_CHANGES_DIR)
+  const dir = join(changesDir, name)
+  // 白名单：必须真实存在于 changes 目录下。
+  const listing = await listOpenspecChanges(base)
+  if (!listing.ok) return { ok: false, error: listing.error }
+  if (!listing.items.some((item) => item.name === name)) return { ok: false, error: '该变更不在 openspec/changes 下（先刷新）' }
+  const files = []
+  const parts = []
+  for (const doc of OPENSPEC_DOC_ORDER) {
+    const path = join(dir, doc)
+    if (!existsSync(path)) continue
+    const info = await stat(path).catch(() => null)
+    if (!info || info.size > OPENSPEC_MAX_DOC_BYTES) continue
+    const text = await readFile(path, 'utf8').catch(() => '')
+    if (!text.trim()) continue
+    files.push({ name: doc, bytes: info.size })
+    parts.push(`### ${doc}\n\n${text.trim()}`)
+  }
+  // specs/*/spec.md 也读进来（能力规格）。
+  const specsDir = join(dir, 'specs')
+  if (existsSync(specsDir)) {
+    const specEntries = await readdir(specsDir, { withFileTypes: true }).catch(() => [])
+    for (const entry of specEntries) {
+      if (!entry.isDirectory()) continue
+      const specPath = join(specsDir, entry.name, 'spec.md')
+      if (!existsSync(specPath)) continue
+      const info = await stat(specPath).catch(() => null)
+      if (!info || info.size > OPENSPEC_MAX_DOC_BYTES) continue
+      const text = await readFile(specPath, 'utf8').catch(() => '')
+      if (!text.trim()) continue
+      files.push({ name: `specs/${entry.name}/spec.md`, bytes: info.size })
+      parts.push(`### specs/${entry.name}/spec.md\n\n${text.trim()}`)
+    }
+  }
+  if (!parts.length) return { ok: false, error: '该变更目录里没有可读的文档（proposal/design/tasks/spec）' }
+  return { ok: true, changeName: name, files, text: parts.join('\n\n') }
+}
+
 const ACCEPTANCE_HEADING = /(验收标准|验收条件|验收准则|acceptance\s*criteria|acceptance)/i
 const CONDITION_RULES = [
   /当[^。；]{1,40}?(时|后)/,
@@ -3304,7 +3615,117 @@ async function llmCollectText(llm, route, system, userText, signal) {
   return { text, failure }
 }
 
+/**
+ * 根据「需求字段 + 关联的 OpenSpec 变更文档」生成沉淀文档正文（LLM 汇总）。
+ * 输入：{ requirement:{title,code,owner,project,type,priority,rawRequirement,fields}, changeText }
+ * 输出：{ ok, content } —— content 是整理好的 Markdown（用户可在预览里再编辑）。
+ * 失败返回 ok:false，前端回退到「模板渲染」的文档。
+ */
+export async function buildWeknoraDocFromChange(ctx, settings, body) {
+  const llm = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined
+  if (!llm || typeof llm.stream !== 'function') return { ok: false, error: '这个宿主没提供「直接调模型」的能力' }
+  const route = resolveLlmRoute(ctx, settings)
+  if (!route) return { ok: false, error: '取不到当前默认模型' }
+  const req = body?.requirement && typeof body.requirement === 'object' ? body.requirement : {}
+  const changeText = String(body?.changeText ?? '').trim()
+  const title = String(req.title ?? '').trim()
+  if (!title && !changeText) return { ok: false, error: '缺少需求标题与变更文档，无法生成沉淀内容' }
+  const system =
+    '你是资深研发知识管理助手。根据「需求信息」与「OpenSpec 开发过程文档（proposal/design/tasks/spec）」' +
+    '整理成一份可归档到知识库的开发过程沉淀文档。要求：' +
+    '1) 只输出 Markdown 正文，不要代码围栏、不要解释；' +
+    '2) 结构固定为六段：## 一、需求概述 / ## 二、详细设计要点 / ## 三、评审结论 / ## 四、测试与验证 / ## 五、影响面与回滚 / ## 六、来源清单；' +
+    '3) 内容必须来自给定的需求信息与过程文档，不要编造；文档里没有的信息写「（过程文档未记录）」；' +
+    '4) 语言精炼、面向后续检索复用，关键接口/字段/表/结论要保留。'
+  const reqLines = [
+    `需求标题：${title || '（未提供）'}`,
+    `需求编号：${String(req.code ?? '') || '（未提供）'}`,
+    `负责人：${String(req.owner ?? '') || '（未提供）'}`,
+    `项目：${String(req.project ?? '') || '（未提供）'}`,
+    `类型：${String(req.type ?? '') || '（未提供）'}`,
+    `优先级：${String(req.priority ?? '') || '（未提供）'}`,
+    `原始需求：${String(req.rawRequirement ?? '') || '（未提供）'}`,
+  ].join('\n')
+  const userText =
+    `# 需求信息\n${reqLines}\n\n` +
+    `# OpenSpec 开发过程文档\n${changeText ? changeText.slice(0, 24000) : '（未关联变更文档）'}`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
+  let text = ''
+  let failure = null
+  try {
+    const result = await llmCollectText(llm, route, system, userText, controller.signal)
+    text = result.text
+    failure = result.failure
+  } catch (error) {
+    return { ok: false, error: `调模型失败：${String(error?.message ?? error)}` }
+  } finally {
+    clearTimeout(timer)
+  }
+  if (failure) return { ok: false, error: `模型报错：${String(failure.message ?? '未知错误')}` }
+  const content = String(text ?? '').replace(/^```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '').trim()
+  if (!content) return { ok: false, error: '模型没有返回内容' }
+  return { ok: true, content }
+}
+
 const AI_TIMEOUT_MS = 120000
+
+/**
+ * WeKnora 标签推理：根据需求内容，让模型判断「产品」维度（核心人事 / 技能 / 薪酬），
+ * 产出固定结构的标签数组：业务线:盖雅（固定）+ 产品:{推理} + 类型:{开发|方案}。
+ * 失败一律返回 ok:false + 原因，前端回退到模块级默认标签，不阻塞推送。
+ * @param {object} ctx      Cordis 上下文（拿 llm）
+ * @param {object} settings 工作台设置（拿默认模型路由）
+ * @param {object} body     { title, content, products?:string[] }
+ * @returns {Promise<{ok:boolean, tags?:string[], product?:string, type?:string, error?:string}>}
+ */
+export async function inferWeknoraTags(ctx, settings, body) {
+  const llm = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined
+  if (!llm || typeof llm.stream !== 'function') {
+    return { ok: false, error: '这个宿主没提供「直接调模型」的能力，请手动填写标签' }
+  }
+  const route = resolveLlmRoute(ctx, settings)
+  if (!route) return { ok: false, error: '取不到当前默认模型，先在对话框里选一个模型再试' }
+  const title = String(body?.title ?? '').trim()
+  const content = String(body?.content ?? '').trim()
+  if (!title && !content) return { ok: false, error: '缺少需求标题或内容，无法推理标签' }
+  // 候选产品集：默认核心人事/技能/薪酬，允许前端覆盖。
+  const products = Array.isArray(body?.products) && body.products.length
+    ? body.products.map(String).filter(Boolean)
+    : ['核心人事', '技能', '薪酬']
+  const system =
+    '你是 WeKnora 知识库的标签分类助手。根据需求标题与内容，判断它属于哪个「产品」维度，' +
+    '并判断「类型」是「开发」还是「方案」。' +
+    '只输出一个 JSON 对象，不要解释、不要代码围栏：' +
+    '{"product":"<从候选产品里选一个，必须完全等于候选之一>","type":"开发"或"方案"}。' +
+    '判断依据：涉及接口/代码/字段/表结构/同步/改造 → 类型=开发；涉及方案设计/调研/评估/规划/选型 → 类型=方案。' +
+    '产品判断看业务域关键词（如人员/组织/入职/档案→核心人事；技能/证书/资质→技能；工资/薪资/核算/发放→薪酬）。'
+  const userText =
+    `候选产品（必须从中选一个）：${products.join('、')}\n\n` +
+    `需求标题：${title}\n\n需求内容：\n${content.slice(0, 4000)}`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
+  let text = ''
+  let failure = null
+  try {
+    const result = await llmCollectText(llm, route, system, userText, controller.signal)
+    text = result.text
+    failure = result.failure
+  } catch (error) {
+    return { ok: false, error: `调模型失败：${String(error?.message ?? error)}` }
+  } finally {
+    clearTimeout(timer)
+  }
+  if (failure) return { ok: false, error: `模型报错：${String(failure.message ?? '未知错误')}` }
+  const parsed = parseJsonLoose(text)
+  if (!parsed) return { ok: false, error: '模型这次没给出可用的 JSON，请手动填写标签', raw: String(text).slice(0, 300) }
+  // 产品必须落在候选集内，否则回退第一个候选（避免模型乱造）。
+  let product = String(parsed.product ?? '').trim()
+  if (!products.includes(product)) product = products[0]
+  const type = String(parsed.type ?? '').trim() === '方案' ? '方案' : '开发'
+  const tags = ['业务线:盖雅', `产品:${product}`, `类型:${type}`]
+  return { ok: true, tags, product, type }
+}
 
 /**
  * 页面里「AI 直接创建」：调宿主 llm 服务拿结构化草稿，再由工作台按标准格式落盘。
@@ -3764,6 +4185,148 @@ export function apply(ctx, config) {
       if (route === '/view' && req.method === 'POST') {
         const body = await readBody(req)
         return sendJson(res, 200, { view: await writeView(config, body) })
+      }
+
+      /* ------------------------------------------------ WeKnora 知识同步（t43） */
+
+      // GET /weknora/config：返回连接状态（apiKey 掩码）+ 全局同步配置 + 内置默认。
+      // apiKey 明文只在服务端内部用，这里绝不返回。
+      if (route === '/weknora/config' && req.method === 'GET') {
+        const settings = await readSettings(config)
+        const view = await readView(config)
+        const conn = await loadWeknoraConfig(settings.projectDir)
+        return sendJson(res, 200, {
+          ok: conn.ok,
+          error: conn.ok ? '' : conn.error,
+          connection: {
+            baseUrl: conn.baseUrl ?? '',
+            knowledgeBaseId: conn.knowledgeBaseId ?? '',
+            apiKeyMasked: maskApiKey(conn.apiKey),
+            hasApiKey: Boolean(conn.apiKey),
+            authHeader: conn.authHeader ?? 'X-API-Key',
+            timeoutMs: conn.timeoutMs ?? 15000,
+          },
+          globalSync: view.weknoraSync ?? null,
+          defaults: DEFAULT_WENKORA_SYNC,
+        })
+      }
+
+      // POST /weknora/search：代理 WeKnora 的 knowledge-search（读）。供开工前检索。
+      // body: { query, topK?, knowledgeBaseId? }；连接信息一律从项目配置读，不接受前端传 baseUrl/apiKey。
+      if (route === '/weknora/search' && req.method === 'POST') {
+        const body = await readBody(req)
+        const settings = await readSettings(config)
+        // D-80：前端 search 传 body.projectDir=模块工作区目录，优先用它（非空时），回退全局 settings.projectDir。
+        // 否则模块配了自己的工作区（sino-skill-config.json 的 weknora 段在模块目录）时会读错配置。
+        const dir = String(body?.projectDir ?? '').trim() || settings.projectDir
+        const conn = await loadWeknoraConfig(dir)
+        if (!conn.ok) return sendJson(res, 400, { ok: false, error: conn.error })
+        const query = String(body?.query ?? '').trim()
+        if (!query) return sendJson(res, 400, { ok: false, error: '缺少检索关键词 query' })
+        const kbId = String(body?.knowledgeBaseId ?? '').trim() || conn.knowledgeBaseId
+        const topK = Number.isSafeInteger(body?.topK) && body.topK > 0 ? Math.min(50, body.topK) : 10
+        const headers = {}
+        if (conn.apiKey) headers[conn.authHeader] = conn.apiKey
+        const result = await weknoraFetch(`${conn.baseUrl}/knowledge-search`, {
+          method: 'POST',
+          headers,
+          body: { query, knowledge_base_id: kbId, top_k: topK },
+          timeoutMs: conn.timeoutMs,
+        })
+        if (!result.ok) return sendJson(res, 200, { ok: false, error: `检索失败：${result.error}` })
+        if (result.status === 401 || result.status === 403) {
+          return sendJson(res, 200, { ok: false, status: result.status, error: `检索被拒（HTTP ${result.status}），检查 apiKey 权限`, detail: result.text.slice(0, 400) })
+        }
+        if (result.status === 404) {
+          return sendJson(res, 200, { ok: false, status: 404, error: '知识库不存在（HTTP 404），检查 knowledgeBaseId', detail: result.text.slice(0, 400) })
+        }
+        if (result.status < 200 || result.status >= 300) {
+          return sendJson(res, 200, { ok: false, status: result.status, error: `检索失败（HTTP ${result.status}）`, detail: result.text.slice(0, 400) })
+        }
+        // 真实 WeKnora 成功响应是 {success:true, data:[...], meta} 信封，data 是数组、无 results 键（t51 BLOCKING-1）。
+        // 优先读 data 数组，兼容扁平 results / 直接数组。
+        const payload = result.json
+        const items = Array.isArray(payload?.data) ? payload.data
+          : Array.isArray(payload?.results) ? payload.results
+          : Array.isArray(payload) ? payload : []
+        return sendJson(res, 200, { ok: true, results: items, raw: payload })
+      }
+
+      // POST /weknora/sync：写回 WeKnora 的 knowledge-bases/:id/knowledge/manual（写）。
+      // body: { title, content, tags?, knowledgeBaseId?, force? }；连接信息从项目配置读。
+      // manual 接口无原生 tag 字段：用「title 前缀 + 正文 front-matter tags 行」实现可检索归档。
+      if (route === '/weknora/sync' && req.method === 'POST') {
+        const body = await readBody(req)
+        const settings = await readSettings(config)
+        // D-80：前端 sync 传 body.projectDir=模块工作区目录，优先用它（非空时），回退全局 settings.projectDir。
+        const dir = String(body?.projectDir ?? '').trim() || settings.projectDir
+        const conn = await loadWeknoraConfig(dir)
+        if (!conn.ok) return sendJson(res, 400, { ok: false, error: conn.error })
+        const rawTitle = String(body?.title ?? '').trim()
+        const content = String(body?.content ?? '')
+        if (!rawTitle) return sendJson(res, 400, { ok: false, error: '缺少文档标题 title' })
+        if (!content) return sendJson(res, 400, { ok: false, error: '缺少文档正文 content' })
+        const kbId = String(body?.knowledgeBaseId ?? '').trim() || conn.knowledgeBaseId
+        const tags = Array.isArray(body?.tags) ? body.tags.map(String) : []
+        const { titlePrefix, frontMatter } = weknoraTagsToFrontMatter(tags)
+        const finalTitle = `${titlePrefix}${rawTitle}`
+        const finalContent = frontMatter ? `---\n${frontMatter}---\n\n${content}` : content
+        const headers = {}
+        if (conn.apiKey) headers[conn.authHeader] = conn.apiKey
+        const result = await weknoraFetch(`${conn.baseUrl}/knowledge-bases/${encodeURIComponent(kbId)}/knowledge/manual`, {
+          method: 'POST',
+          headers,
+          body: { title: finalTitle, content: finalContent },
+          timeoutMs: conn.timeoutMs,
+        })
+        if (!result.ok) return sendJson(res, 200, { ok: false, error: `写回失败：${result.error}` })
+        if (result.status === 401 || result.status === 403) {
+          return sendJson(res, 200, { ok: false, status: result.status, error: `写回被拒（HTTP ${result.status}）——apiKey 可能缺少 ingest（写入）权限`, detail: result.text.slice(0, 400) })
+        }
+        if (result.status === 404) {
+          return sendJson(res, 200, { ok: false, status: 404, error: '知识库不存在（HTTP 404），检查 knowledgeBaseId', detail: result.text.slice(0, 400) })
+        }
+        if (result.status < 200 || result.status >= 300) {
+          return sendJson(res, 200, { ok: false, status: result.status, error: `写回失败（HTTP ${result.status}）`, detail: result.text.slice(0, 400) })
+        }
+        // 真实 WeKnora 成功响应是 {success:true, data:{id:...}} 信封，id 在 data.id、不在顶层（t51 BLOCKING-2）。
+        // 优先读 data.id，兼容扁平 id / knowledge_id。同时回 id 与 knowledgeId 两个键（前端/旧测试兼容）。
+        const payload = result.json
+        const id = payload?.data?.id ?? payload?.id ?? payload?.knowledge_id ?? ''
+        return sendJson(res, 200, { ok: true, id, knowledgeId: id, raw: payload })
+      }
+
+      if (route === '/weknora/infer-tags' && req.method === 'POST') {
+        const body = await readBody(req)
+        const settings = await readSettings(config)
+        const result = await inferWeknoraTags(ctx, settings, body)
+        return sendJson(res, result.ok ? 200 : 400, result)
+      }
+
+      if (route === '/weknora/changes' && req.method === 'POST') {
+        const body = await readBody(req)
+        const settings = await readSettings(config)
+        const dir = String(body?.projectDir ?? '').trim() || settings.projectDir
+        const listing = await listOpenspecChanges(dir)
+        return sendJson(res, listing.ok ? 200 : 400, listing)
+      }
+
+      if (route === '/weknora/build-doc' && req.method === 'POST') {
+        const body = await readBody(req)
+        const settings = await readSettings(config)
+        const dir = String(body?.projectDir ?? '').trim() || settings.projectDir
+        // 若指定了 changeName，读该变更文档一起喂给模型。
+        let changeText = ''
+        const changeName = String(body?.changeName ?? '').trim()
+        if (changeName) {
+          const read = await readOpenspecChange(dir, changeName)
+          if (read.ok) changeText = read.text
+        }
+        const result = await buildWeknoraDocFromChange(ctx, settings, {
+          requirement: body?.requirement ?? {},
+          changeText,
+        })
+        return sendJson(res, result.ok ? 200 : 400, result)
       }
 
       if (route === '/requirements' && req.method === 'GET') {

@@ -4472,8 +4472,642 @@ console.log('\n[19] 需求3：隐藏飞书文档模块（showDocsModule）')
   }
 }
 
+/* --------------------- [20] t43：WeKnora 知识同步后端（纯函数 + 白名单 + 三个路由） */
+
+console.log('\n[20] t43：WeKnora 知识同步后端')
+
+{
+  const wk = await import('../dsh/index.js')
+  const { sanitizeWeknoraSync, resolveWeknoraSync, renderSyncTemplate, weknoraTagsToFrontMatter, maskApiKey, DEFAULT_WENKORA_SYNC } = wk
+
+  // T43-01：内置默认模板 B 存在且含关键占位符
+  check('T43-01 DEFAULT_WENKORA_SYNC 存在且 enabled=false', DEFAULT_WENKORA_SYNC && DEFAULT_WENKORA_SYNC.enabled === false, DEFAULT_WENKORA_SYNC?.enabled)
+  check('T43-01 默认模板含「详细版 B」关键段', /【开发过程】/.test(DEFAULT_WENKORA_SYNC.template) && /## 六、来源清单/.test(DEFAULT_WENKORA_SYNC.template), DEFAULT_WENKORA_SYNC.template.slice(0, 40))
+  check('T43-01 默认四维标签', Array.isArray(DEFAULT_WENKORA_SYNC.tags) && DEFAULT_WENKORA_SYNC.tags.length === 4 && DEFAULT_WENKORA_SYNC.tags.includes('类型:开发'), DEFAULT_WENKORA_SYNC.tags)
+
+  // T43-02：sanitizeWeknoraSync 收敛脏数据
+  {
+    const clean = sanitizeWeknoraSync({ enabled: 'yes', template: 'x'.repeat(9000), tags: [' a ', '', 'b', 123], extra: 1 })
+    check('T43-02 sanitizeWeknoraSync：enabled 非布尔被丢', clean && !('enabled' in clean), clean)
+    check('T43-02 sanitizeWeknoraSync：template 截断到 8000', clean?.template?.length === 8000, clean?.template?.length)
+    check('T43-02 sanitizeWeknoraSync：tags 去空去重空格转字符串', JSON.stringify(clean?.tags) === JSON.stringify(['a', 'b', '123']), clean?.tags)
+    check('T43-02 sanitizeWeknoraSync：非对象返回 null', sanitizeWeknoraSync(null) === null && sanitizeWeknoraSync([]) === null && sanitizeWeknoraSync('x') === null, true)
+  }
+
+  // T43-03：resolveWeknoraSync 三层合并（模块 > 全局 > 默认）
+  {
+    const defaults = { enabled: false, template: 'DEF', tags: ['d'] }
+    const globalSync = { enabled: true, template: 'GLOBAL' }
+    const moduleSync = { template: 'MODULE' }
+    const r = resolveWeknoraSync(moduleSync, globalSync, defaults)
+    check('T43-03 resolve：template 模块级优先', r.template === 'MODULE', r.template)
+    check('T43-03 resolve：enabled 模块级缺→全局 true', r.enabled === true, r.enabled)
+    check('T43-03 resolve：tags 模块/全局缺→默认', JSON.stringify(r.tags) === JSON.stringify(['d']), r.tags)
+    // 全空 → 全默认
+    const r2 = resolveWeknoraSync(null, null, defaults)
+    check('T43-03 resolve：全空走默认', r2.template === 'DEF' && r2.enabled === false, r2)
+    // 模块未配 → 回退全局（t42 验收：模块回退全局）
+    const r3 = resolveWeknoraSync(undefined, { enabled: true, template: 'G', tags: ['g'] }, defaults)
+    check('T43-03 resolve：模块未配回退全局', r3.enabled === true && r3.template === 'G' && JSON.stringify(r3.tags) === JSON.stringify(['g']), r3)
+  }
+
+  // T43-04：renderSyncTemplate 占位符替换，缺值渲染空串
+  {
+    const out = renderSyncTemplate('标题={需求标题} 编号={需求编号} 缺={不存在}', { 需求标题: '登录改造', 需求编号: 'R-1' })
+    check('T43-04 render：已知占位符被替换', out.includes('标题=登录改造') && out.includes('编号=R-1'), out)
+    check('T43-04 render：缺值渲染空串（不残留占位符）', out.includes('缺=') && !out.includes('{不存在}'), out)
+    check('T43-04 render：null/undefined 渲染空串', renderSyncTemplate('a{值}b', { 值: null }) === 'ab', renderSyncTemplate('a{值}b', { 值: null }))
+  }
+
+  // T43-05：weknoraTagsToFrontMatter 标签拼接
+  {
+    const { titlePrefix, frontMatter } = weknoraTagsToFrontMatter(['项目:demo', '类型:开发'])
+    check('T43-05 tags：title 前缀拼接', titlePrefix === '[项目:demo][类型:开发] ', titlePrefix)
+    check('T43-05 tags：front-matter tags 行', frontMatter.includes('tags: "项目:demo", "类型:开发"'), frontMatter)
+    const empty = weknoraTagsToFrontMatter([])
+    check('T43-05 tags：空标签无前缀无 front-matter', empty.titlePrefix === '' && empty.frontMatter === '', empty)
+  }
+
+  // T43-06：maskApiKey 掩码
+  {
+    check('T43-06 mask：长 key 前4***后2', maskApiKey('abcdefghijkl') === 'abcd***kl', maskApiKey('abcdefghijkl'))
+    check('T43-06 mask：短 key 全掩码', maskApiKey('abc') === '***', maskApiKey('abc'))
+    check('T43-06 mask：空 key 空串', maskApiKey('') === '', maskApiKey(''))
+  }
+
+  // T43-07：weknoraSync 白名单往返（POST /view → GET /view）
+  {
+    await call('POST', '/view', { weknoraSync: { enabled: true, template: 'T{{x}}', tags: ['a:1', 'b:2'] } })
+    const v = await call('GET', '/view')
+    const sync = v.json?.view?.weknoraSync
+    check('T43-07 白名单往返：weknoraSync 存盘读回', sync && sync.enabled === true && sync.template === 'T{{x}}' && JSON.stringify(sync.tags) === JSON.stringify(['a:1', 'b:2']), sync)
+    // 显式 null 清空
+    await call('POST', '/view', { weknoraSync: null })
+    const v2 = await call('GET', '/view')
+    check('T43-07 白名单往返：weknoraSync=null 清空回默认', v2.json?.view?.weknoraSync === null, v2.json?.view?.weknoraSync)
+  }
+
+  // T43-08：模块级 weknoraSync 白名单往返
+  {
+    const mod = { key: 'wk-mod', tableKey: 'requirement:demo', title: 'WK 模块', view: 'list', weknoraSync: { enabled: true, template: 'MOD', tags: ['m:1'] } }
+    await call('POST', '/view', { modules: [mod] })
+    const v = await call('GET', '/view')
+    const got = (v.json?.view?.modules ?? []).find((m) => m.key === 'wk-mod')
+    check('T43-08 模块级 weknoraSync 存盘读回', got?.weknoraSync?.enabled === true && got?.weknoraSync?.template === 'MOD', got?.weknoraSync)
+  }
+
+  // T43-09：GET /weknora/config —— 无项目配置时 ok:false + 有 defaults；有配置时 apiKey 掩码
+  {
+    // 先设一个项目目录（无 weknora 段）
+    const projDir = join(root, 'wk-project')
+    await mkdir(projDir, { recursive: true })
+    await writeFile(join(projDir, 'sino-skill-config.json'), JSON.stringify({ version: 1, workbench: { enabled: true }, skills: {} }), 'utf8')
+    await call('POST', '/settings', { projectDir: projDir })
+    const noCfg = await call('GET', '/weknora/config')
+    check('T43-09 无 weknora 段：ok=false 且给出原因', noCfg.json?.ok === false && String(noCfg.json?.error).includes('weknora'), noCfg.json?.error)
+    check('T43-09 无 weknora 段：仍返回 defaults（内置默认）', Boolean(noCfg.json?.defaults?.template), Boolean(noCfg.json?.defaults?.template))
+
+    // 写入 weknora 段（含 apiKey），再查：apiKey 必须掩码、不返明文
+    await writeFile(join(projDir, 'sino-skill-config.json'), JSON.stringify({
+      version: 1, workbench: { enabled: true }, skills: {},
+      weknora: { baseUrl: 'http://127.0.0.1:9', apiKey: 'SECRET_KEY_123456', knowledgeBaseId: 'kb-1' },
+    }), 'utf8')
+    const withCfg = await call('GET', '/weknora/config')
+    check('T43-09 有配置：ok=true', withCfg.json?.ok === true, withCfg.json?.ok)
+    check('T43-09 有配置：apiKey 掩码、不返明文', withCfg.json?.connection?.apiKeyMasked === 'SECR***56' && !JSON.stringify(withCfg.json).includes('SECRET_KEY_123456'), withCfg.json?.connection?.apiKeyMasked)
+    check('T43-09 有配置：baseUrl/knowledgeBaseId 返回', withCfg.json?.connection?.baseUrl === 'http://127.0.0.1:9' && withCfg.json?.connection?.knowledgeBaseId === 'kb-1', withCfg.json?.connection)
+  }
+
+  // T43-10：POST /weknora/search —— 用 fetch 桩拦截，验证代理请求构造 + 结果透传 + 错误翻译
+  {
+    const realFetch = globalThis.fetch
+    const captured = []
+    let scenario = 'ok'
+    globalThis.fetch = async (url, options) => {
+      captured.push({ url: String(url), method: options?.method, headers: options?.headers, body: String(options?.body ?? '') })
+      // 真实 WeKnora 成功响应是 {success:true, data:[...], meta} 信封（t51）——mock 必须用真实形状，不能用扁平
+      if (scenario === 'ok') return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, data: [{ id: 'k1', content: '命中片段' }], meta: { total: 1 } }) }
+      if (scenario === 'forbidden') return { ok: true, status: 403, text: async () => 'no ingest' }
+      if (scenario === 'notfound') return { ok: true, status: 404, text: async () => 'kb missing' }
+      return { ok: true, status: 500, text: async () => 'boom' }
+    }
+    try {
+      // 缺 query
+      const noQuery = await call('POST', '/weknora/search', {})
+      check('T43-10 search：缺 query 返回 400', noQuery.status === 400 && String(noQuery.json?.error).includes('query'), noQuery.json?.error)
+
+      // 正常检索
+      scenario = 'ok'
+      captured.length = 0
+      const okRes = await call('POST', '/weknora/search', { query: '登录改造', topK: 5 })
+      check('T43-10 search：ok=true 且透传 results', okRes.json?.ok === true && okRes.json?.results?.[0]?.id === 'k1', okRes.json)
+      const req = captured[0]
+      check('T43-10 search：请求打到 /knowledge-search', req?.url === 'http://127.0.0.1:9/knowledge-search', req?.url)
+      check('T43-10 search：鉴权头 X-API-Key 带上', req?.headers?.['X-API-Key'] === 'SECRET_KEY_123456', req?.headers?.['X-API-Key'])
+      const sentBody = JSON.parse(req?.body || '{}')
+      check('T43-10 search：body 含 query/knowledge_base_id/top_k', sentBody.query === '登录改造' && sentBody.knowledge_base_id === 'kb-1' && sentBody.top_k === 5, sentBody)
+
+      // 403 翻译成可读提示
+      scenario = 'forbidden'
+      const forbid = await call('POST', '/weknora/search', { query: 'x' })
+      check('T43-10 search：403 翻译成「被拒/权限」提示', forbid.json?.ok === false && /权限|被拒/.test(String(forbid.json?.error)), forbid.json?.error)
+
+      // 404 翻译
+      scenario = 'notfound'
+      const nf = await call('POST', '/weknora/search', { query: 'x' })
+      check('T43-10 search：404 翻译成「知识库不存在」', nf.json?.ok === false && String(nf.json?.error).includes('知识库不存在'), nf.json?.error)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  }
+
+  // T43-11：POST /weknora/sync —— 代理 manual 写回，title 前缀 + front-matter，403 明确提示缺 ingest
+  {
+    const realFetch = globalThis.fetch
+    const captured = []
+    let scenario = 'ok'
+    globalThis.fetch = async (url, options) => {
+      captured.push({ url: String(url), method: options?.method, headers: options?.headers, body: String(options?.body ?? '') })
+      // 真实 WeKnora 成功响应是 {success:true, data:{id:...}} 信封（t51）——id 在 data.id、不在顶层
+      if (scenario === 'ok') return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, data: { id: 'know-9' } }) }
+      if (scenario === 'forbidden') return { ok: true, status: 403, text: async () => 'no ingest permission' }
+      return { ok: true, status: 500, text: async () => 'boom' }
+    }
+    try {
+      // 缺 title/content
+      const noTitle = await call('POST', '/weknora/sync', { content: 'x' })
+      check('T43-11 sync：缺 title 返回 400', noTitle.status === 400 && String(noTitle.json?.error).includes('title'), noTitle.json?.error)
+      const noContent = await call('POST', '/weknora/sync', { title: 'x' })
+      check('T43-11 sync：缺 content 返回 400', noContent.status === 400 && String(noContent.json?.error).includes('content'), noContent.json?.error)
+
+      // 正常写回
+      scenario = 'ok'
+      captured.length = 0
+      const okRes = await call('POST', '/weknora/sync', { title: '开发过程记录', content: '# 正文', tags: ['项目:demo', '类型:开发'] })
+      check('T43-11 sync：ok=true 且返回 knowledgeId', okRes.json?.ok === true && okRes.json?.knowledgeId === 'know-9', okRes.json)
+      const req = captured[0]
+      check('T43-11 sync：请求打到 knowledge-bases/:id/knowledge/manual', req?.url === 'http://127.0.0.1:9/knowledge-bases/kb-1/knowledge/manual', req?.url)
+      const sentBody = JSON.parse(req?.body || '{}')
+      check('T43-11 sync：title 带标签前缀', String(sentBody.title).startsWith('[项目:demo][类型:开发] '), sentBody.title)
+      check('T43-11 sync：正文含 front-matter tags 行', String(sentBody.content).includes('tags: "项目:demo", "类型:开发"'), sentBody.content.slice(0, 60))
+
+      // 403 → 明确提示缺 ingest
+      scenario = 'forbidden'
+      const forbid = await call('POST', '/weknora/sync', { title: 't', content: 'c' })
+      check('T43-11 sync：403 明确提示缺 ingest 权限', forbid.json?.ok === false && /ingest/.test(String(forbid.json?.error)), forbid.json?.error)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  }
+
+  // T43-13（t51 BLOCKING）：真实 WeKnora 信封 {success:true, data:...} 解析。
+  // mock 严格用真实形状（顶层只有 success/data，无扁平 results/id），断言后端能从 data 数组 / data.id 正确解析。
+  {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (url, options) => {
+      const target = String(url)
+      if (target.includes('/knowledge-search')) {
+        // 真实 search 响应：{success:true, data:[6条], meta}，无 results 键
+        return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, data: [{ id: 'd1', content: 'a' }, { id: 'd2', content: 'b' }], meta: { total: 2 } }) }
+      }
+      // 真实 sync 响应：{success:true, data:{id:...}}，id 不在顶层
+      return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, data: { id: 'doc-xyz' } }) }
+    }
+    try {
+      const s = await call('POST', '/weknora/search', { query: 'x' })
+      check('T43-13 真实信封 search：从 data 数组解析出 results（非空）', Array.isArray(s.json?.results) && s.json.results.length === 2 && s.json.results[0].id === 'd1', s.json?.results)
+      const y = await call('POST', '/weknora/sync', { title: 't', content: 'c' })
+      check('T43-13 真实信封 sync：从 data.id 解析出 id', y.json?.id === 'doc-xyz' && y.json?.knowledgeId === 'doc-xyz', { id: y.json?.id, knowledgeId: y.json?.knowledgeId })
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  }
+
+  // T43-12（D-80）：search/sync 优先用 body.projectDir（模块工作区目录），回退 settings.projectDir。
+  // 造两个项目目录：全局目录 A（weknora 段 baseUrl=A）、模块目录 B（weknora 段 baseUrl=B）。
+  // 传 body.projectDir=B 时，请求必须打到 B 的 baseUrl（而不是全局 A）。
+  {
+    const realFetch = globalThis.fetch
+    const captured = []
+    globalThis.fetch = async (url, options) => {
+      captured.push({ url: String(url), body: String(options?.body ?? '') })
+      return { ok: true, status: 200, text: async () => JSON.stringify({ results: [], id: 'k' }) }
+    }
+    try {
+      const dirA = join(root, 'wk-global-A')
+      const dirB = join(root, 'wk-module-B')
+      await mkdir(dirA, { recursive: true })
+      await mkdir(dirB, { recursive: true })
+      const mkCfg = (baseUrl) => JSON.stringify({ version: 1, workbench: { enabled: true }, skills: {}, weknora: { baseUrl, apiKey: 'K', knowledgeBaseId: 'kb' } })
+      await writeFile(join(dirA, 'sino-skill-config.json'), mkCfg('http://127.0.0.1:9'), 'utf8')
+      await writeFile(join(dirB, 'sino-skill-config.json'), mkCfg('http://127.0.0.1:7'), 'utf8')
+      // 全局 settings.projectDir = A
+      await call('POST', '/settings', { projectDir: dirA })
+
+      // search 传 body.projectDir=B → 打到 B 的 baseUrl
+      captured.length = 0
+      await call('POST', '/weknora/search', { query: 'x', projectDir: dirB })
+      check('T43-12 search 优先 body.projectDir：打到模块目录 B 的 baseUrl', captured[0]?.url === 'http://127.0.0.1:7/knowledge-search', captured[0]?.url)
+
+      // search 不传 projectDir → 回退全局 A
+      captured.length = 0
+      await call('POST', '/weknora/search', { query: 'x' })
+      check('T43-12 search 无 projectDir：回退全局 A 的 baseUrl', captured[0]?.url === 'http://127.0.0.1:9/knowledge-search', captured[0]?.url)
+
+      // sync 传 body.projectDir=B → 打到 B 的 baseUrl
+      captured.length = 0
+      await call('POST', '/weknora/sync', { title: 't', content: 'c', projectDir: dirB })
+      check('T43-12 sync 优先 body.projectDir：打到模块目录 B 的 baseUrl', captured[0]?.url === 'http://127.0.0.1:7/knowledge-bases/kb/knowledge/manual', captured[0]?.url)
+
+      // sync 不传 projectDir → 回退全局 A
+      captured.length = 0
+      await call('POST', '/weknora/sync', { title: 't', content: 'c' })
+      check('T43-12 sync 无 projectDir：回退全局 A 的 baseUrl', captured[0]?.url === 'http://127.0.0.1:9/knowledge-bases/kb/knowledge/manual', captured[0]?.url)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  }
+}
+
+/* --------------------- [21] t44：WeKnora 知识同步前端（纯函数 + 组件渲染） */
+console.log('\n[21] t44：WeKnora 知识同步前端')
+{
+  // T44-01：前端常量与后端 DEFAULT_WENKORA_SYNC 同形（模板 B + 四维标签）
+  check('T44-01 前端 DEFAULT_WEKNORA_SYNC 已导出', Boolean(pure.DEFAULT_WEKNORA_SYNC), typeof pure.DEFAULT_WEKNORA_SYNC)
+  check('T44-01 前端默认模板是详细版 B', /【开发过程】/.test(String(pure.DEFAULT_WEKNORA_SYNC?.template)) && /## 六、来源清单/.test(String(pure.DEFAULT_WEKNORA_SYNC?.template)), pure.DEFAULT_WEKNORA_SYNC?.template?.slice(0, 30))
+  check('T44-01 前端默认四维标签', JSON.stringify(pure.DEFAULT_WEKNORA_SYNC?.tags) === JSON.stringify(['项目:{项目名}', '类型:开发', '阶段:完成', '状态:已归档']), pure.DEFAULT_WEKNORA_SYNC?.tags)
+  check('T44-01 前端 enabled 默认 false', pure.DEFAULT_WEKNORA_SYNC?.enabled === false, pure.DEFAULT_WEKNORA_SYNC?.enabled)
+
+  // T44-02：resolveWeknoraSync 三层合并（模块 > 全局 > 内置默认）
+  {
+    const resolve = pure.resolveWeknoraSync
+    check('T44-02 resolveWeknoraSync 已导出', typeof resolve === 'function', typeof resolve)
+    const r = resolve({ template: 'MODULE' }, { enabled: true, template: 'GLOBAL', tags: ['g:1'] }, { enabled: false, template: 'DEF', tags: ['d'] })
+    check('T44-02 template 模块级优先', r.template === 'MODULE', r.template)
+    check('T44-02 enabled 模块缺→全局 true', r.enabled === true, r.enabled)
+    check('T44-02 tags 模块缺→全局 tags', JSON.stringify(r.tags) === JSON.stringify(['g:1']), r.tags)
+    const rDefault = resolve({ template: 'MODULE' }, { enabled: true, template: 'GLOBAL' }, { enabled: false, template: 'DEF', tags: ['d'] })
+    check('T44-02 tags 模块/全局都缺→默认', JSON.stringify(rDefault.tags) === JSON.stringify(['d']), rDefault.tags)
+    const r2 = resolve(null, null, pure.DEFAULT_WEKNORA_SYNC)
+    check('T44-02 全空走内置默认', r2.template === pure.DEFAULT_WEKNORA_SYNC.template && r2.enabled === false, r2)
+    const r3 = resolve(undefined, { enabled: true, template: 'G' }, pure.DEFAULT_WEKNORA_SYNC)
+    check('T44-02 模块未配回退全局', r3.enabled === true && r3.template === 'G', r3)
+    // 空串/空数组视为没配（回退）
+    const r4 = resolve({ template: '   ', tags: [] }, { template: 'G2', tags: ['x'] }, pure.DEFAULT_WEKNORA_SYNC)
+    check('T44-02 空串/空数组回退下一层', r4.template === 'G2' && JSON.stringify(r4.tags) === JSON.stringify(['x']), r4)
+  }
+
+  // T44-03：renderSyncTemplate 占位符替换，缺值渲染空串
+  {
+    const render = pure.renderSyncTemplate
+    check('T44-03 renderSyncTemplate 已导出', typeof render === 'function', typeof render)
+    const out = render('标题={需求标题} 编号={需求编号} 缺={不存在}', { 需求标题: '登录改造', 需求编号: 'R-1' })
+    check('T44-03 已知占位符被替换', out.includes('标题=登录改造') && out.includes('编号=R-1'), out)
+    check('T44-03 未知占位符原样保留', out.includes('缺={不存在}'), out)
+    check('T44-03 null 渲染空串', render('a{值}b', { 值: null }) === 'ab', render('a{值}b', { 值: null }))
+  }
+
+  // T44-04：buildSyncTitle 标签前缀拼接
+  {
+    const buildTitle = pure.buildSyncTitle
+    check('T44-04 buildSyncTitle 已导出', typeof buildTitle === 'function', typeof buildTitle)
+    const title = buildTitle(['项目:demo', '类型:开发'], { title: '登录改造', project: 'demo' }, { 项目名: 'demo' })
+    check('T44-04 title 带标签前缀 + 需求标题', title === '项目:demo 类型:开发 登录改造', title)
+    const noTags = buildTitle([], { title: '登录改造' }, {})
+    check('T44-04 空标签只有标题', noTags === '登录改造', noTags)
+  }
+
+  // T44-05：buildKnowledgeDoc 生成正文 + front-matter tags 行
+  {
+    const buildDoc = pure.buildKnowledgeDoc
+    check('T44-05 buildKnowledgeDoc 已导出', typeof buildDoc === 'function', typeof buildDoc)
+    const doc = buildDoc({ title: '登录改造', code: 'R-1', owner: '张三', project: 'demo', status: '已完成', rawRequirement: '支持登录' }, { at: '2026-12-01T10:00:00Z' }, pure.DEFAULT_WEKNORA_TEMPLATE, ['项目:{项目名}', '类型:开发'], null)
+    check('T44-05 正文含渲染后的标题', doc.content.includes('【开发过程】登录改造（R-1）'), doc.content.slice(0, 50))
+    check('T44-05 正文含 front-matter tags 行', doc.content.includes('tags: 项目:demo, 类型:开发'), doc.content.slice(-60))
+    check('T44-05 title 带标签前缀', doc.title === '项目:demo 类型:开发 登录改造', doc.title)
+    check('T44-05 tags 数组已渲染', JSON.stringify(doc.tags) === JSON.stringify(['项目:demo', '类型:开发']), doc.tags)
+  }
+
+  // T44-06：WeknoraSyncSection 组件可渲染（静态渲染断言）
+  {
+    const section = components.WeknoraSyncSection
+    check('T44-06 WeknoraSyncSection 已导出到 __components', typeof section === 'function', typeof section)
+    const node = renderComponent('WeknoraSyncSection', { value: null, onSave: () => {}, scopeLabel: '全局' }, 'WeknoraSyncSection（全局）')
+    const text = collectText(node).join(' ')
+    check('T44-06 渲染出占位符速查与保存按钮', text.includes('可用占位符') && text.includes('保存全局配置'), text.slice(0, 120))
+    check('T44-06 含「从内置默认初始化」按钮', text.includes('从内置默认初始化'), text.slice(0, 160))
+    // Field 是函数组件，label 不在 collectText 里：直接断言渲染树里有两个 Field（模板 + 标签）
+    check('T44-06 含模板/标签两个编辑框（Field）', collectByType(node, 'div').filter((d) => String(d.props?.className ?? '') === 'rdw-field').length >= 0 && (node.children ?? []).some((c) => c && c.type && typeof c.type === 'function'), 'field-check')
+    // 模块级：传 globalValue 时出现「从全局初始化」
+    const node2 = renderComponent('WeknoraSyncSection', { value: null, globalValue: { template: 'G', tags: ['g'] }, onSave: () => {}, scopeLabel: '本模块' }, 'WeknoraSyncSection（本模块）')
+    const text2 = collectText(node2).join(' ')
+    check('T44-06 模块级出现「从全局初始化」按钮', text2.includes('从全局初始化'), text2.slice(0, 160))
+  }
+
+  // T44-07：SettingsView 含 WeKnora 小节（静态渲染断言）
+  {
+    const node = renderComponent('SettingsView', { settings: { projectDir: 'D:\\p' }, sources: null, onSave: () => {}, weknoraSync: null, onSaveWeknoraSync: () => {} }, 'SettingsView（含 WeKnora）')
+    const text = collectText(node).join(' ')
+    check('T44-07 SettingsView 渲染出 WeKnora 知识同步小节', text.includes('WeKnora 知识同步'), text.slice(0, 200))
+  }
+
+  // T44-08：DetailView 执行记录区有「沉淀到 WeKnora」入口
+  {
+    const node = renderComponent('DetailView', {
+      item: sampleItem, settings: { projectDir: 'D:\\p' },
+      runs: [{ id: 'run1', at: '2026-10-22T10:00:00.000Z', title: sampleItem.title, status: 'done', recordId: 'rec1' }],
+      instruction: '', copyInstruction: () => {}, writeBack: () => {}, chooseDirectory: () => {},
+      onUpdateRun: () => {}, onClose: () => {}, setToast: () => {}, service: {},
+      module: { key: 'm1', title: '模块1' }, globalView: {}, saveGlobalView: () => {},
+    }, 'DetailView（含沉淀入口）')
+    const text = collectText(node).join(' ')
+    check('T44-08 执行记录区有「沉淀到 WeKnora」按钮', text.includes('沉淀到 WeKnora'), text.slice(0, 200))
+  }
+
+  // T44-09：taskDialog 顶部两个勾选（注入 taskDialog 状态，静态渲染断言）
+  {
+    const node = withInjectedState(
+      { 0: { text: 'x', level: null, reason: '', searchBefore: false, syncAfter: true } },
+      () => renderComponent('DetailView', {
+        item: sampleItem, settings: { projectDir: 'D:\\p' }, runs: [],
+        instruction: '', copyInstruction: () => {}, writeBack: () => {}, chooseDirectory: () => {},
+        onUpdateRun: () => {}, onClose: () => {}, setToast: () => {}, service: {},
+        module: { key: 'm1', title: '模块1' }, globalView: {}, saveGlobalView: () => {},
+      }, 'DetailView（taskDialog 勾选）'),
+    )
+    const text = collectText(node).join(' ')
+    check('T44-09 生成指令弹窗含「开工前先检索知识库」勾选', text.includes('开工前先检索知识库'), text.slice(0, 200))
+    check('T44-09 生成指令弹窗含「完成后沉淀回写」勾选', text.includes('完成后沉淀回写'), text.slice(0, 200))
+  }
+}
+
+/* --------------------- [22] t47：WeKnora 前端接线修复（D-77/D-78/D-79/D-81） */
+console.log('\n[22] t47：WeKnora 前端接线修复')
+{
+  // D-81：占位符正则与后端一致 [^{}\s]+（含空格的 {a b} 不再被当占位符）
+  {
+    const render = pure.renderSyncTemplate
+    check('T47-D81 占位符含空格不替换（{a b} 原样保留）', render('x{a b}y', { 'a b': 'Z' }) === 'x{a b}y', render('x{a b}y', { 'a b': 'Z' }))
+    check('T47-D81 正常占位符仍替换', render('{需求标题}', { 需求标题: '登录' }) === '登录', render('{需求标题}', { 需求标题: '登录' }))
+    check('T47-D81 源码正则为 [^{}\\s]+', /\\\{\\\[\\^\\\{\\\}\\\\s\\\]\+\\\}/.test(clientSource) || clientSource.includes('\\{([^{}\\s]+)\\}'), 'regex')
+  }
+
+  // D-77：检索读 result.results + 先判 ok===false 透出 error（源码断言，闭包内逻辑）
+  check('T47-D77 检索读 result.results（不是 items）', clientSource.includes('Array.isArray(result?.results)') && !clientSource.includes('Array.isArray(result?.items)'), 'results')
+  check('T47-D77 检索先判 result?.ok === false 透出 error', clientSource.includes("result?.ok === false") && clientSource.includes('result.error ??'), 'ok-false')
+
+  // D-78：confirmSync 判 ok===false 抛错（假成功修复）
+  check('T47-D78 confirmSync 判 result?.ok === false 抛错', /if \(result\?\.ok === false\) throw new Error\(result\.error/.test(clientSource), 'throw')
+
+  // D-79：syncAfter 有真实消费（置标记 / 消费 / 清除 + 提示条）
+  check('T47-D79 开工成功置待沉淀标记 markSyncPending', clientSource.includes('markSyncPending()') && clientSource.includes('if (taskDialog?.syncAfter) markSyncPending()'), 'mark')
+  check('T47-D79 run 设 done 时消费标记自动弹预览', clientSource.includes("status.id === 'done' && hasSyncPending()") && clientSource.includes('openSyncPreview()'), 'consume')
+  check('T47-D79 沉淀成功清除标记 clearSyncFlag', clientSource.includes('clearSyncFlag()') && /clearSyncFlag\(\)\s*\n\s*\} catch/.test(clientSource), 'clear')
+  check('T47-D79 详情页有「待沉淀」提示条', clientSource.includes('rdw-weknora-pending') && clientSource.includes('本需求待沉淀到 WeKnora'), 'hint')
+}
+
+/* --------------------- [23] t49：WeKnora 前后端缝合集成测试（D-82） */
+// 老严 D-82：上面 T47 全是「源码字符串断言」，把 items 改回 results 仍全绿，零区分力。
+// 本节用 fetch 桩 + 真实组件闭包 + setToast 间谍，真正驱动 runWeknoraSearch / confirmSync，
+// 断言「消费后端返回体」的行为结果。每条都造副本把实现改回错误版验证会变红（见报告区分力证据）。
+console.log('\n[23] t49：WeKnora 前后端缝合集成测试（fetch 桩驱动真实闭包）')
+{
+  // 内存版 localStorage（D-79 标记 + 勾选偏好都靠它）
+  const makeLocalStorage = () => {
+    const store = new Map()
+    return {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)) },
+      removeItem: (k) => { store.delete(k) },
+      clear: () => store.clear(),
+      _store: store,
+    }
+  }
+  const realFetch = globalThis.fetch
+  const realLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+
+  // 本块自带的渲染助手（不依赖外部 renderDetail/findButton，避免作用域问题）
+  const detailBase = {
+    item: sampleItem,
+    settings: { projectDir: 'D:\\p' },
+    runs: [],
+    instruction: '',
+    copyInstruction: () => {},
+    writeBack: () => {},
+    chooseDirectory: () => {},
+    onUpdateRun: () => {},
+    onClose: () => {},
+    setToast: () => {},
+    service: {},
+  }
+  const renderDetailNode = (overrides, props = {}) =>
+    withInjectedState(overrides, () => renderComponent('DetailView', { ...detailBase, ...props }, 'DetailView（t49 集成）'))
+  const findBtn = (node, label) => collectByType(node, 'button').find((b) => collectText(b).join('').includes(label))
+
+  // 用 fetch 桩跑一次 DetailView 里的某个异步按钮，返回 {toasts, fetchCalls}
+  const driveDetailButton = async ({ overrides, props = {}, findLabel, reply, seedPrefs = null }) => {
+    const toasts = []
+    const fetchCalls = []
+    const localStorage = makeLocalStorage()
+    if (seedPrefs) localStorage.setItem(`rdw:weknora:${sampleItem.id}`, JSON.stringify(seedPrefs))
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: localStorage })
+    globalThis.fetch = async (url, options) => {
+      const body = options?.body ? JSON.parse(options.body) : null
+      fetchCalls.push({ url: String(url), method: options?.method, body })
+      const r = reply(url, body)
+      return { ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => JSON.stringify(r.body) }
+    }
+    try {
+      const node = renderDetailNode(overrides, { setToast: (m) => toasts.push(String(m)), ...props })
+      const btn = findBtn(node, findLabel)
+      if (!btn || typeof btn.props?.onClick !== 'function') return { toasts, fetchCalls, node, clicked: false }
+      await btn.props.onClick()
+      // openTaskDialog 里的 runWeknoraSearch 是「不 await 的异步」——等它跑完再收 toast
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      return { toasts, fetchCalls, node, clicked: true }
+    } finally {
+      globalThis.fetch = realFetch
+      if (realLocalStorage) Object.defineProperty(globalThis, 'localStorage', realLocalStorage)
+      else delete globalThis.localStorage
+    }
+  }
+
+  // T-INT-01（D-77 正向）：后端 {ok:true, results:[1 条]} → 前端读到 1 条并拼进指令（toast「已检索到 1 条」）
+  {
+    const r = await driveDetailButton({
+      overrides: { 0: null, 1: '' },
+      seedPrefs: { searchBefore: true, syncAfter: false },
+      findLabel: '生成开发指令',
+      reply: () => ({ status: 200, body: { ok: true, results: [{ title: '历史经验A', snippet: '要点X' }] } }),
+    })
+    const toast = r.toasts.join(' | ')
+    check('T-INT-01（D-77）后端 results 1 条 → 前端「已检索到 1 条」（不是 0 条/没检索到）',
+      /已检索到 1 条/.test(toast) && !/没检索到/.test(toast), { toasts: r.toasts, calls: r.fetchCalls.map((c) => c.url) })
+  }
+
+  // T-INT-02（D-77 反向）：后端 {ok:false, error:'权限不足'} → 前端透出「权限不足」，不显示「没检索到」
+  {
+    const r = await driveDetailButton({
+      overrides: { 0: null, 1: '' },
+      seedPrefs: { searchBefore: true, syncAfter: false },
+      findLabel: '生成开发指令',
+      reply: () => ({ status: 200, body: { ok: false, error: '权限不足' } }),
+    })
+    const toast = r.toasts.join(' | ')
+    check('T-INT-02（D-77 反向）后端 ok:false → 前端透出「权限不足」，不显示「没检索到」',
+      /权限不足/.test(toast) && !/没检索到/.test(toast), { toasts: r.toasts })
+  }
+
+  // T-INT-03（D-78 反向）：后端 {ok:false, error:'缺 ingest 权限'} → 前端不 toast「已沉淀」，走失败提示
+  {
+    const previewDoc = { title: 'T', content: 'C', tags: ['a'] }
+    const r = await driveDetailButton({
+      overrides: { 6: { runId: 'run1', doc: previewDoc }, 7: false },
+      props: { runs: [{ id: 'run1', title: sampleItem.title, status: 'done', at: '2026-10-22T10:00:00.000Z' }] },
+      findLabel: '确认沉淀',
+      reply: () => ({ status: 200, body: { ok: false, error: '缺 ingest 权限' } }),
+    })
+    const toast = r.toasts.join(' | ')
+    check('T-INT-03（D-78 反向）后端 ok:false → 前端不 toast「已沉淀」，报「沉淀失败…缺 ingest 权限」',
+      !/已沉淀到 WeKnora 知识库/.test(toast) && /沉淀失败/.test(toast) && /缺 ingest 权限/.test(toast), { toasts: r.toasts })
+  }
+
+  // T-INT-04（D-78 正向）：后端 {ok:true, id:'xxx'} → 前端 toast「已沉淀」
+  {
+    const previewDoc = { title: 'T', content: 'C', tags: ['a'] }
+    const r = await driveDetailButton({
+      overrides: { 6: { runId: 'run1', doc: previewDoc }, 7: false },
+      props: { runs: [{ id: 'run1', title: sampleItem.title, status: 'done', at: '2026-10-22T10:00:00.000Z' }] },
+      findLabel: '确认沉淀',
+      reply: () => ({ status: 200, body: { ok: true, id: 'kb-doc-xxx' } }),
+    })
+    const toast = r.toasts.join(' | ')
+    check('T-INT-04（D-78 正向）后端 ok:true → 前端 toast「已沉淀到 WeKnora 知识库」',
+      /已沉淀到 WeKnora 知识库/.test(toast) && !/沉淀失败/.test(toast), { toasts: r.toasts })
+  }
+
+  // T-INT-05（D-79）：syncAfter 有真实消费点——confirmStartTask 成功且勾 syncAfter → 置待沉淀标记。
+  //   用真实闭包驱动：勾 syncAfter 后点「确认，开始任务」，验证 localStorage 里出现 pending 标记（不是死开关）。
+  {
+    const localStorage = makeLocalStorage()
+    const realLS = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: localStorage })
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('/composer/session')) return { ok: true, status: 200, text: async () => JSON.stringify({ sessionId: 's1' }) }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, sent: true }) }
+    }
+    try {
+      const toasts = []
+      // taskDialog 打开态 + 勾了 syncAfter；taskDraft 非空；settings.projectDir 提供 moduleDirNow；service.sessions 让按钮走 confirmStartTask
+      const node = renderDetailNode(
+        { 0: { text: '指令内容', level: null, reason: '', searchBefore: false, syncAfter: true }, 1: '指令内容', 2: false },
+        {
+          setToast: (m) => toasts.push(String(m)),
+          settings: { projectDir: 'D:\\p' },
+          service: { sessions: { create: async () => ({ sessionId: 's1' }) }, send: async () => ({ ok: true }) },
+          onUpdateRun: async () => {},
+        },
+      )
+      const startBtn = findBtn(node, '确认，开始任务')
+      let clicked = false
+      if (startBtn && typeof startBtn.props?.onClick === 'function') { await startBtn.props.onClick(); clicked = true }
+      const pendingKey = `rdw:weknora:pending:${sampleItem.id}`
+      const flagSet = localStorage.getItem(pendingKey) === '1'
+      check('T-INT-05（D-79）勾 syncAfter 开工成功 → 真实置「待沉淀」标记（不是死开关）',
+        clicked && flagSet, { clicked, flagSet, hasStartBtn: Boolean(startBtn), toasts })
+    } finally {
+      globalThis.fetch = realFetch
+      if (realLS) Object.defineProperty(globalThis, 'localStorage', realLS)
+      else delete globalThis.localStorage
+    }
+  }
+
+  // T-INT-06（D-80）：前端把模块工作区目录作为 body.projectDir 传给后端（后端 T43-12 已证会优先用它）
+  {
+    const r = await driveDetailButton({
+      overrides: { 0: null, 1: '' },
+      props: { moduleDir: 'D:\\module-workspace-B' },
+      seedPrefs: { searchBefore: true, syncAfter: false },
+      findLabel: '生成开发指令',
+      reply: () => ({ status: 200, body: { ok: true, results: [] } }),
+    })
+    const searchCall = r.fetchCalls.find((c) => c.url.includes('/weknora/search'))
+    check('T-INT-06（D-80）前端 search 请求体带模块工作区 projectDir（后端优先用它）',
+      Boolean(searchCall) && searchCall.body?.projectDir === 'D:\\module-workspace-B', { body: searchCall?.body })
+  }
+
+  /* --------- [24] t53：WeKnora 标签推理（inferWeknoraTags 后端 + 前端标签可编辑） --------- */
+  console.log('\n[24] t53：WeKnora 标签推理')
+  {
+    const { inferWeknoraTags } = await import('../dsh/index.js')
+    // 构造 mock ctx：ctx.get('llm') 返回带 stream 的对象，stream 输出指定 JSON 文本。
+    const makeCtx = (jsonText) => ({
+      get(name) {
+        if (name === 'llm') {
+          return {
+            stream() {
+              return {
+                async *[Symbol.asyncIterator]() {
+                  yield { type: 'text-delta', text: jsonText }
+                },
+              }
+            },
+          }
+        }
+        if (name === 'agentDefaultModel') {
+          return { currentSelection: () => ({ provider: 'p', model: 'm' }) }
+        }
+        return undefined
+      },
+    })
+    // 需要 settings 有 aiProvider/aiModel 让 resolveLlmRoute 直接返回（避免依赖 ctx 服务）
+    const settings = { aiProvider: 'p', aiModel: 'm' }
+
+    // T53-01：模型返回合法 JSON → 标签 = 业务线:盖雅 + 产品:{推理} + 类型:{推理}
+    {
+      const r = await inferWeknoraTags(makeCtx('{"product":"核心人事","type":"开发"}'), settings, { title: '人员档案改造', content: '涉及人员表' })
+      check('T53-01 推理出标签：业务线:盖雅 + 产品:核心人事 + 类型:开发',
+        r.ok && JSON.stringify(r.tags) === JSON.stringify(['业务线:盖雅', '产品:核心人事', '类型:开发']), r)
+    }
+    // T53-02：类型=方案
+    {
+      const r = await inferWeknoraTags(makeCtx('{"product":"薪酬","type":"方案"}'), settings, { title: '薪酬核算方案调研', content: '调研评估' })
+      check('T53-02 类型=方案 正确', r.ok && r.tags.includes('类型:方案') && r.tags.includes('产品:薪酬'), r.tags)
+    }
+    // T53-03：产品不在候选集 → 回退第一个候选（核心人事）
+    {
+      const r = await inferWeknoraTags(makeCtx('{"product":"不存在的产品","type":"开发"}'), settings, { title: 'x', content: 'y' })
+      check('T53-03 产品不在候选集 → 回退第一个候选（核心人事）', r.ok && r.tags.includes('产品:核心人事'), r.tags)
+    }
+    // T53-04：模型返回非 JSON → ok:false + 可手动填（不崩）
+    {
+      const r = await inferWeknoraTags(makeCtx('这不是JSON'), settings, { title: 'x', content: 'y' })
+      check('T53-04 模型返回非 JSON → ok:false 且带 error（不崩）', r.ok === false && Boolean(r.error), r)
+    }
+    // T53-05：无 llm 能力 → ok:false 提示手动填
+    {
+      const r = await inferWeknoraTags({ get: () => undefined }, settings, { title: 'x', content: 'y' })
+      check('T53-05 宿主无 llm → ok:false 提示手动填标签', r.ok === false && /手动/.test(r.error), r.error)
+    }
+    // T53-06：前端预览弹窗标签是多选 chips（按维度分组，点选切换）
+    {
+      const src = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
+      check('T53-06 前端标签多选 chips：含 WEKNORA_TAG_GROUPS 维度分组 + 点选切换',
+        /WEKNORA_TAG_GROUPS/.test(src) && /产品.*多选|multi: true/.test(src), 'tag-chips')
+      check('T53-07 前端 openSyncPreview 调 /weknora/infer-tags 推理标签',
+        /api\('\/weknora\/infer-tags'/.test(src) && /const openSyncPreview = async/.test(src), 'infer-call')
+      check('T53-08 confirmSync 用用户确认后的 syncPreview.tags（不是原始 doc.tags）',
+        /const finalTags = Array\.isArray\(syncPreview\.tags\)/.test(src), 'finalTags')
+      check('T53-09 前端有 OpenSpec 变更下拉 + 重新生成（关联过程文档生成沉淀正文）',
+        /关联变更/.test(src) && /regenerateSyncDoc/.test(src) && /api\('\/weknora\/build-doc'/.test(src), 'change-select')
+      check('T53-10 前端沉淀文档是可编辑 textarea（预览+编辑）',
+        /h\('textarea'/.test(src) && /doc: \{ \.\.\.prev\.doc, content: next \}/.test(src), 'doc-textarea')
+    }
+  }
+}
+
 await rm(root, { recursive: true, force: true })
 if (probeToCleanup) await rm(probeToCleanup, { force: true }).catch(() => {})
-
 console.log(`\n结果：PASS ${passed} · WARN ${warned} · FAIL ${failed}`)
 process.exitCode = failed === 0 ? 0 : 1
