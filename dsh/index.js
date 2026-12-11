@@ -3251,23 +3251,37 @@ const OPENSPEC_DOC_ORDER = ['proposal.md', 'design.md', 'tasks.md', 'impact-anal
 const OPENSPEC_MAX_DOC_BYTES = 60 * 1024
 
 /** 列出项目 openspec/changes 下的变更目录（排除 archive），按修改时间倒序。 */
-export async function listOpenspecChanges(projectDir) {
+export async function listOpenspecChanges(projectDir, query = '') {
   const base = String(projectDir ?? '').trim()
-  if (!base) return { ok: false, error: '缺少项目目录', items: [] }
+  if (!base) return { ok: false, error: '缺少项目目录', items: [], active: [], archived: [] }
   const changesDir = join(base, OPENSPEC_CHANGES_DIR)
-  if (!existsSync(changesDir)) return { ok: true, projectDir: base, dir: changesDir, exists: false, items: [] }
-  const entries = await readdir(changesDir, { withFileTypes: true }).catch(() => [])
-  const items = []
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue
-    const name = String(entry.name ?? '')
-    if (!name || name === 'archive' || name.startsWith('.')) continue
-    const dir = join(changesDir, name)
-    const info = await stat(dir).catch(() => null)
-    items.push({ name, dir, mtime: info ? info.mtime.toISOString() : '' })
+  if (!existsSync(changesDir)) return { ok: true, projectDir: base, dir: changesDir, exists: false, items: [], active: [], archived: [] }
+  const q = String(query ?? '').trim().toLowerCase()
+  const match = (name) => !q || name.toLowerCase().includes(q)
+  // 扫描一个目录下的 change 子目录（排除 archive 自身与隐藏目录）。
+  const scan = async (rootDir, archived) => {
+    const entries = await readdir(rootDir, { withFileTypes: true }).catch(() => [])
+    const out = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const name = String(entry.name ?? '')
+      if (!name || name === 'archive' || name.startsWith('.')) continue
+      if (!match(name)) continue
+      const dir = join(rootDir, name)
+      const info = await stat(dir).catch(() => null)
+      out.push({ name, dir, archived, mtime: info ? info.mtime.toISOString() : '' })
+    }
+    // 各自按更新日期降序。
+    out.sort((a, b) => String(b.mtime).localeCompare(String(a.mtime)))
+    return out
   }
-  items.sort((a, b) => String(b.mtime).localeCompare(String(a.mtime)))
-  return { ok: true, projectDir: base, dir: changesDir, exists: true, items }
+  // 未归档：openspec/changes/<change>；已归档：openspec/changes/archive/<change>。
+  const active = await scan(changesDir, false)
+  const archiveDir = join(changesDir, 'archive')
+  const archived = existsSync(archiveDir) ? await scan(archiveDir, true) : []
+  // 合并顺序：未归档在前、已归档在后（各自已按日期降序）。
+  const items = [...active, ...archived]
+  return { ok: true, projectDir: base, dir: changesDir, exists: true, items, active, archived }
 }
 
 /** 读一个 change 目录下的关键文档（proposal/design/tasks/…），返回拼接后的文本与各文件清单。 */
@@ -3277,12 +3291,12 @@ export async function readOpenspecChange(projectDir, changeName) {
   if (!base || !name) return { ok: false, error: '缺少项目目录或变更名' }
   // 防路径穿越：change 名只允许字母数字与 - _ .
   if (!/^[A-Za-z0-9._-]+$/.test(name)) return { ok: false, error: '变更名不合法' }
-  const changesDir = join(base, OPENSPEC_CHANGES_DIR)
-  const dir = join(changesDir, name)
-  // 白名单：必须真实存在于 changes 目录下。
+  // 白名单：必须真实存在于 changes 目录下（未归档或已归档），用其真实 dir（归档的在 archive/ 下）。
   const listing = await listOpenspecChanges(base)
   if (!listing.ok) return { ok: false, error: listing.error }
-  if (!listing.items.some((item) => item.name === name)) return { ok: false, error: '该变更不在 openspec/changes 下（先刷新）' }
+  const hit = listing.items.find((item) => item.name === name)
+  if (!hit) return { ok: false, error: '该变更不在 openspec/changes 下（先刷新）' }
+  const dir = hit.dir
   const files = []
   const parts = []
   for (const doc of OPENSPEC_DOC_ORDER) {
@@ -4307,7 +4321,8 @@ export function apply(ctx, config) {
         const body = await readBody(req)
         const settings = await readSettings(config)
         const dir = String(body?.projectDir ?? '').trim() || settings.projectDir
-        const listing = await listOpenspecChanges(dir)
+        const query = String(body?.query ?? '').trim()
+        const listing = await listOpenspecChanges(dir, query)
         return sendJson(res, listing.ok ? 200 : 400, listing)
       }
 

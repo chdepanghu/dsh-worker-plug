@@ -905,6 +905,11 @@ check(
   { inject: clientModule?.inject },
 )
 check(
+  'T53-21 客户端 inject 声明 sessions（否则 ctx.get(sessions) 为空，发消息报「没提供能力」）',
+  Array.isArray(clientModule?.inject) && clientModule.inject.includes('sessions'),
+  { inject: clientModule?.inject },
+)
+check(
   '客户端带官方 Harness 的原生接入点：main 主面板 + sidebar.panellist 左栏入口',
   clientSource.includes("slots.inject('main'") && clientSource.includes("slots.inject('sidebar.panellist'"),
 )
@@ -3843,12 +3848,19 @@ console.log('\n[17] 需求2：确认开工三级降级 + 指令弹窗')
   const buttonLabels = (node) => collectByType(node, 'button').map((b) => collectText(b).join(''))
   const findButton = (node, label) => collectByType(node, 'button').find((b) => collectText(b).join('').includes(label))
 
-  /* T2-01：弹窗打开 → textarea 预填当前渲染结果，可编辑 */
+  /* T2-01：弹窗打开 → 指令内容只读预览（pre）+ 「编辑完整指令…」按钮；编辑弹窗里 textarea 可编辑 */
   {
     const openNode = renderDetail({ 0: { text: '预填指令', level: null, reason: '' }, 1: '预填指令' }, {}, 'DetailView（T2-01 弹窗打开）')
-    const draftField = allNodesOf(openNode).find((n) => typeof n.type === 'function' && n.props?.textarea === true && n.props?.value === '预填指令')
-    check('T2-01 弹窗打开：textarea 预填当前渲染结果', Boolean(draftField), allNodesOf(openNode).filter((n) => typeof n.type === 'function').map((n) => n.props?.value))
-    check('T2-01 弹窗打开：textarea 可编辑（onChange 是函数）', Boolean(draftField) && typeof draftField.props.onChange === 'function')
+    // 预览区：pre 节点，内容为 taskDraft
+    const previewPre = allNodesOf(openNode).find((n) => n.type === 'pre' && collectText(n).join('').includes('预填指令'))
+    check('T2-01 弹窗打开：预览区 pre 显示当前指令内容', Boolean(previewPre), allNodesOf(openNode).filter((n) => n.type === 'pre').map((n) => collectText(n).join('')))
+    // 编辑按钮存在
+    check('T2-01 有「编辑完整指令…」按钮（点开大弹窗编辑）', buttonLabels(openNode).some((t) => t.includes('编辑完整指令')), buttonLabels(openNode))
+    // 编辑弹窗（taskEditorOpen=第 9 个 useState，索引 8）里 textarea 可编辑
+    const editorNode = renderDetail({ 0: { text: '预填指令', level: null, reason: '' }, 1: '预填指令', 8: true }, {}, 'DetailView（T2-01 编辑弹窗）')
+    const draftArea = allNodesOf(editorNode).find((n) => n.type === 'textarea' && n.props?.value === '预填指令')
+    check('T2-01 编辑弹窗：textarea 预填当前指令内容', Boolean(draftArea), allNodesOf(editorNode).filter((n) => n.type === 'textarea').map((n) => n.props?.value))
+    check('T2-01 编辑弹窗：textarea 可编辑（onChange 是函数）', Boolean(draftArea) && typeof draftArea.props.onChange === 'function')
     // 入口按钮存在（用户从这里打开弹窗）
     const entryNode = renderDetail({}, {}, 'DetailView（T2-01 入口）')
     check('T2-01 有「生成开发指令…」入口按钮', buttonLabels(entryNode).some((t) => t.includes('生成开发指令')), buttonLabels(entryNode))
@@ -4132,6 +4144,17 @@ console.log('\n[18] 需求1：模块级指令模板 + 预览')
     const out = renderTpl(tplItem, tplSettings, tplSkills, null, '已知：{{title}} 未知：{{nope}}')
     check('T1-04 未知占位符 {{nope}} 原样保留', out.includes('{{nope}}'), out)
     check('T1-04 已知占位符仍被替换', out.includes('技能标签支持 Excel 批量导入') && !out.includes('{{title}}'), out)
+  }
+
+  /* T1-09：{{fields.字段名}} 取单个多维表格字段值（勾选字段插入用） */
+  {
+    const out = renderTpl(tplItem, tplSettings, tplSkills, null, '- 备注：{{fields.备注}}\n- 优先级：{{fields.优先级}}')
+    check('T1-09 {{fields.备注}} 取到字段值「额外字段」', out.includes('备注：额外字段'), out)
+    check('T1-09 {{fields.优先级}} 取到「P0」', out.includes('优先级：P0'), out)
+    check('T1-09 不残留 {{fields.备注}} 原文', !out.includes('{{fields.备注}}'), out)
+    // 不存在的字段 → 空串（不报错、不残留占位符）
+    const out2 = renderTpl(tplItem, tplSettings, tplSkills, null, 'X：{{fields.不存在字段}}Y')
+    check('T1-09 不存在的字段渲染为空串（不残留占位符）', !out2.includes('{{fields.不存在字段}}') && out2.includes('X：Y'), out2)
   }
 
   /* T1-05：模板存盘往返 → 保存后 GET /view，instructionTemplate 原样读回（走真实 writeView→sanitizeModule） */
@@ -5040,7 +5063,24 @@ console.log('\n[23] t49：WeKnora 前后端缝合集成测试（fetch 桩驱动�
   /* --------- [24] t53：WeKnora 标签推理（inferWeknoraTags 后端 + 前端标签可编辑） --------- */
   console.log('\n[24] t53：WeKnora 标签推理')
   {
-    const { inferWeknoraTags } = await import('../dsh/index.js')
+    const { inferWeknoraTags, listOpenspecChanges } = await import('../dsh/index.js')
+    // T53-12/13：listOpenspecChanges 归档分组 + 模糊搜索（用临时目录造 active/archive 结构）
+    {
+      const tmpProj = await mkdtemp(join(tmpdir(), 'openspec-chg-'))
+      const changesDir = join(tmpProj, 'openspec', 'changes')
+      const archiveDir = join(changesDir, 'archive')
+      await mkdir(join(changesDir, 'alpha-feature'), { recursive: true })
+      await mkdir(join(changesDir, 'beta-fix'), { recursive: true })
+      await mkdir(join(archiveDir, 'old-gamma'), { recursive: true })
+      const r = await listOpenspecChanges(tmpProj)
+      check('T53-12 listOpenspecChanges 分组：未归档 active 2 个、已归档 archived 1 个，items=active+archived',
+        r.ok && r.active.length === 2 && r.archived.length === 1 && r.items.length === 3 && r.archived[0].archived === true,
+        { active: r.active?.map((c) => c.name), archived: r.archived?.map((c) => c.name) })
+      const s = await listOpenspecChanges(tmpProj, 'gamma')
+      check('T53-13 listOpenspecChanges 模糊搜索 gamma → 命中已归档 1 个',
+        s.ok && s.items.length === 1 && s.items[0].name === 'old-gamma', s.items?.map((c) => c.name))
+      await rm(tmpProj, { recursive: true, force: true })
+    }
     // 构造 mock ctx：ctx.get('llm') 返回带 stream 的对象，stream 输出指定 JSON 文本。
     const makeCtx = (jsonText) => ({
       get(name) {
@@ -5090,19 +5130,35 @@ console.log('\n[23] t49：WeKnora 前后端缝合集成测试（fetch 桩驱动�
       const r = await inferWeknoraTags({ get: () => undefined }, settings, { title: 'x', content: 'y' })
       check('T53-05 宿主无 llm → ok:false 提示手动填标签', r.ok === false && /手动/.test(r.error), r.error)
     }
-    // T53-06：前端预览弹窗标签是多选 chips（按维度分组，点选切换）
+    // T53-06：需求变更——同步文档不再带任何标签（业务线/产品/技能/类型/方案/其他全部取消）
     {
       const src = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
-      check('T53-06 前端标签多选 chips：含 WEKNORA_TAG_GROUPS 维度分组 + 点选切换',
-        /WEKNORA_TAG_GROUPS/.test(src) && /产品.*多选|multi: true/.test(src), 'tag-chips')
-      check('T53-07 前端 openSyncPreview 调 /weknora/infer-tags 推理标签',
-        /api\('\/weknora\/infer-tags'/.test(src) && /const openSyncPreview = async/.test(src), 'infer-call')
-      check('T53-08 confirmSync 用用户确认后的 syncPreview.tags（不是原始 doc.tags）',
-        /const finalTags = Array\.isArray\(syncPreview\.tags\)/.test(src), 'finalTags')
-      check('T53-09 前端有 OpenSpec 变更下拉 + 重新生成（关联过程文档生成沉淀正文）',
-        /关联变更/.test(src) && /regenerateSyncDoc/.test(src) && /api\('\/weknora\/build-doc'/.test(src), 'change-select')
+      check('T53-06 前端不再渲染标签 chips（标签区已移除，同步文档不带标签）',
+        !/标签（点选切换，可多选；推理结果请确认后推送）/.test(src) && !/h\('span', \{ className: 'rdw-note', style: \{ minWidth: 48 \} \}, `\$\{g\.label\}/.test(src), 'tag-chips-removed')
+      check('T53-07 前端 openSyncPreview 不再调 /weknora/infer-tags（标签推理已取消）',
+        !/api\('\/weknora\/infer-tags'/.test(src) && /const openSyncPreview = async/.test(src) && /buildKnowledgeDoc\(item, latest, resolved\.template, \[\], module\)/.test(src), 'no-infer-call')
+      check('T53-08 confirmSync 用预览页编辑后的标题 + 空标签（不再传 syncPreview.tags）',
+        /const finalTitle = String\(syncPreview\.title \?\? ''\)\.trim\(\)/.test(src) && /tags: \[\],/.test(src) && !/const finalTags = Array\.isArray\(syncPreview\.tags\)/.test(src), 'finalTitle-emptyTags')
+      check('T53-09 前端 OpenSpec 变更：模糊搜索框 + 未归档/已归档分组列表 + 重新生成',
+        /模糊搜索变更名/.test(src) && /group\('未归档'/.test(src) && /group\('已归档'/.test(src) && /regenerateSyncDoc/.test(src) && /api\('\/weknora\/build-doc'/.test(src), 'change-select')
       check('T53-10 前端沉淀文档是可编辑 textarea（预览+编辑）',
         /h\('textarea'/.test(src) && /doc: \{ \.\.\.prev\.doc, content: next \}/.test(src), 'doc-textarea')
+      check('T53-11 需求详情有固定「沉淀到 WeKnora」按钮（不依赖执行记录 runs）',
+        /onClick: openSyncPreview \}, '沉淀到 WeKnora'/.test(src), 'fixed-sync-btn')
+      check('T53-14 沉淀弹窗右上角有 × 关闭按钮',
+        /'aria-label': '关闭'/.test(src) && /\}, '×'\)/.test(src), 'close-x')
+      check('T53-15 沉淀弹窗两栏布局：左栏标签+变更、右栏文档侧边栏预览编辑',
+        /两栏布局/.test(src) && /右栏：文档预览/.test(src) && /flex: '0 0 380px'/.test(src), 'two-column')
+      check('T53-16 沉淀文档默认渲染 Markdown 预览（renderMarkdownToHtml + 预览/编辑切换）',
+        /function renderMarkdownToHtml/.test(src) && /dangerouslySetInnerHTML/.test(src) && /docMode === 'edit'/.test(src) && /'预览'/.test(src) && /'编辑'/.test(src), 'md-preview')
+      check('T53-17 指令模板编辑器：弹窗 + 变量含义说明 + 多维表格字段勾选插入',
+        /编辑指令模板弹窗/.test(src) && /INSTRUCTION_VARS/.test(src) && /多维表格字段（勾选插入/.test(src) && /\{\{fields\./.test(src), 'tpl-editor')
+      check('T53-18 汇总清单占满页面：scroll.is-fill + tablewrap.is-fill 撑满高度',
+        /\.rdw-scroll\.is-fill\{display:flex;flex-direction:column\}/.test(src) && /\.rdw-tablewrap\.is-fill\{flex:1 1 auto/.test(src) && /className: 'rdw-scroll is-fill'/.test(src) && /className: 'rdw-tablewrap is-fill'/.test(src), 'fill')
+      check('T53-19 模板变量/字段插入到光标处（insertAtCursor + tplTextareaRef）',
+        /const insertAtCursor = \(text\) =>/.test(src) && /tplTextareaRef/.test(src) && /selectionStart/.test(src) && /onClick: \(\) => insertAtCursor\(/.test(src) && /insertAtCursor\(`\$\{atLineStart/.test(src), 'cursor-insert')
+      check('T53-20 插入后不滚动（preventScroll + 恢复 scrollTop）',
+        /focus\(\{ preventScroll: true \}\)/.test(src) && /el\.scrollTop = prevScrollTop/.test(src) && /const prevScrollTop = ta \? ta\.scrollTop/.test(src), 'no-scroll')
     }
   }
 }
