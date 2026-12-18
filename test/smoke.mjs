@@ -824,6 +824,29 @@ if (fieldSchema.json?.error) {
 
 const view0 = await call('GET', '/view')
 check('/view 返回默认配置', view0.status === 200 && view0.json?.view?.groupField === '状态' && Array.isArray(view0.json.view.filters))
+// T57-01：新装（没有 view.json）时左栏不该空着 —— 自带一个「开发需求-模板」种子模块
+// 注意：这里直接复用主 root（此刻还没有 view.json），**不另起第二个 apply**——
+// apply 会写模块级的 ACTIVE_LOG_CONFIG，起第二个会把日志落到别的目录、连带打挂 T55-06。
+{
+  const mods0 = view0.json?.view?.modules ?? []
+  check('T57-01 首次读取给出种子模块「开发需求-模板」',
+    mods0.length === 1 && mods0[0].title === '开发需求-模板' && mods0[0].seed === true && !mods0[0].source,
+    mods0)
+  // 用户主动删空成 [] → 不能再回退成种子（删了就删了）
+  await call('POST', '/view', { modules: [] })
+  const afterClear = await call('GET', '/view')
+  check('T57-02 用户删空模块后不再自动补回种子', (afterClear.json?.view?.modules ?? []).length === 0, afterClear.json?.view?.modules)
+  // 老用户已有模块 → 不受影响
+  await call('POST', '/view', { modules: [{ key: 'm1', tableKey: 'requirement:x', title: '我的需求池', view: 'board' }] })
+  const afterOwn = await call('GET', '/view')
+  check('T57-03 已有自定义模块时不追加种子', (afterOwn.json?.view?.modules ?? []).length === 1 && afterOwn.json.view.modules[0].title === '我的需求池' && !afterOwn.json.view.modules[0].seed, afterOwn.json?.view?.modules)
+  // 种子模块可改名（按模板起自己的名字），seed 标记保留
+  await call('POST', '/view', { modules: [{ key: 'seed-requirement', tableKey: 'seed-requirement', title: '开发需求 · 雀巢技能项目', view: 'list', template: 'requirement', seed: true }] })
+  const named = await call('GET', '/view')
+  check('T57-04 种子模块可改名（按模板起自己的名字）', named.json?.view?.modules?.[0]?.title === '开发需求 · 雀巢技能项目' && named.json.view.modules[0].seed === true, named.json?.view?.modules)
+  // 收尾：删掉 view.json，恢复「没有配置文件」的状态，后续用例行为与改动前一致。
+  await rm(join(root, 'view.json'), { force: true })
+}
 
 const savedView = await call('POST', '/view', {
   filters: [
@@ -1448,14 +1471,16 @@ const railWiring = {
   dev: mainModuleOf({ ...frameState, 8: 'dev' }),
   experts: mainModuleOf({ ...frameState, 8: 'experts' }),
   skills: mainModuleOf({ ...frameState, 8: 'skills' }),
+  logs: mainModuleOf({ ...frameState, 8: 'logs' }),
+  settings: mainModuleOf({ ...frameState, 8: 'settings' }),
 }
 check(
-  '左导航四个入口各就各位（总览 / 项目开发 / 专家与专家团 / 技能与规范）',
-  railWiring.overview === 'OverviewModule' && railWiring.dev === 'DevModule' && railWiring.experts === 'ExpertsModule' && railWiring.skills === 'SkillsModule',
+  '左导航入口各就各位（总览 / 项目开发 / 专家与专家团 / 技能与规范 / 调用日志 / 设置）',
+  railWiring.overview === 'OverviewModule' && railWiring.dev === 'DevModule' && railWiring.experts === 'ExpertsModule' && railWiring.skills === 'SkillsModule' && railWiring.logs === 'LogsView' && railWiring.settings === 'GlobalSettingsModule',
   railWiring,
 )
 const frameExpertsText = collectText(frameExperts).join(' ')
-check('左导航里同时有总览 / 项目开发 / 专家与专家团 / 技能与规范', ['总览', '项目开发', '专家与专家团', '技能与规范'].every((label) => frameExpertsText.includes(label)))
+check('左导航里同时有总览 / 项目开发 / 专家与专家团 / 技能与规范 / 调用日志', ['总览', '项目开发', '专家与专家团', '技能与规范', '调用日志'].every((label) => frameExpertsText.includes(label)))
 
 /* 侧边栏：可拖拽调宽 + 改模块名字 */
 
@@ -2005,9 +2030,10 @@ check(
 )
 
 // v4.5.3：选到没有需求源配置的目录 → 明确提示；并确认认到需求源时不误报
+// （项目目录/需求来源属于模块设置；传 moduleKey 走模块模式才能看到这段提示）
 const settingsNoSource = renderComponent(
   'SettingsView',
-  { settings: { projectDir: 'D:\\workspace\\other' }, sources: { sources: [], path: '' }, onCancel: () => {}, onSave: () => {} },
+  { settings: {}, moduleKey: 'demo', moduleTitle: '演示模块', moduleDir: 'D:\\workspace\\other', sources: { sources: [], path: '' }, onCancel: () => {}, onSave: () => {} },
   'SettingsView（目录里没有需求源）',
 )
 const noSourceText = collectText(settingsNoSource).join(' ')
@@ -2019,7 +2045,8 @@ check(
 const settingsWithSource = renderComponent(
   'SettingsView',
   {
-    settings: { projectDir: 'D:\\workspace\\demo' },
+    settings: {},
+    moduleKey: 'demo', moduleTitle: '演示模块', moduleDir: 'D:\\workspace\\demo',
     sources: { sources: [{ name: 'demo', tableName: '需求池', baseUrl: 'https://x' }], path: 'D:\\workspace\\demo\\.requirement-sources.json' },
     onCancel: () => {},
     onSave: () => {},
@@ -2027,6 +2054,56 @@ const settingsWithSource = renderComponent(
   'SettingsView（认到需求源）',
 )
 check('设置页：认到需求源时不误报', !collectText(settingsWithSource).join(' ').includes('没有检测到项目需求源'))
+
+// T56-01：SettingsView 全局模式（moduleKey 空）→ 标题「全局设置」+ 只含真正全局项，不再含项目目录/需求来源/字段映射
+{
+  const globalNode = renderComponent('SettingsView', {
+    settings: { projectDir: 'D:\\p', logRetentionDays: '30' },
+    sources: { sources: [], path: '' },
+    onCancel: () => {}, onSave: () => {},
+    showDocsModule: false, weknoraSync: null,
+  }, 'SettingsView（全局）')
+  const t = collectText(globalNode).join(' ')
+  check('T56-01 全局设置只含全局项（AI全流程/界面/WeKnora/日志与诊断），不含模块级三段',
+    t.includes('全局设置') && t.includes('AI 全流程默认') && t.includes('界面') && t.includes('WeKnora 知识同步') && t.includes('日志与诊断') && t.includes('保存全局设置') &&
+    !t.includes('1. 先选项目目录') && !t.includes('2. 需求来源') && !t.includes('3. 字段映射'), t.slice(0, 200))
+}
+// T56-02：SettingsView 模块模式（moduleKey 非空）→ 标题「模块设置」+ 含项目目录/需求来源/字段映射 + 提示去全局设置，不含全局项
+{
+  const modNode = renderComponent('SettingsView', {
+    settings: { projectDir: 'D:\\p' },
+    sources: { sources: [], path: '' },
+    onCancel: () => {}, onSave: () => {},
+    moduleKey: 'k1', moduleTitle: '测试模块', moduleDir: 'D:\\m',
+  }, 'SettingsView（模块）')
+  const t = collectText(modNode).join(' ')
+  check('T56-02 模块设置含项目目录/需求来源/字段映射，提示去全局设置，不含全局项',
+    t.includes('模块设置') && t.includes('1. 先选项目目录') && t.includes('2. 需求来源') && t.includes('3. 字段映射') && t.includes('全局参数请到左侧') &&
+    !t.includes('日志与诊断') && !t.includes('保存全局设置'), t.slice(0, 220))
+}
+// T56-03：GlobalSettingsModule 组件可渲染（内部挂 SettingsView - 全局）
+{
+  const gNode = renderComponent('GlobalSettingsModule', {
+    state: { settings: { projectDir: 'D:\\p', logRetentionDays: '30' }, larkCli: 'lark-cli' },
+    view: { showDocsModule: false }, saveViewPatch: async () => {}, reloadState: async () => {}, reloadTables: async () => {}, reloadView: async () => {}, uiWorkspace: {}, onClose: () => {},
+  }, 'GlobalSettingsModule')
+  const innerSettings = (gNode?.children ?? []).find((child) => child?.type === components.SettingsView)
+  check('T56-03 全局设置模块渲染出 SettingsView', Boolean(innerSettings), { type: String(gNode?.type), children: (gNode?.children ?? []).map((c) => String(c?.type)) })
+}
+
+// T58：种子/模板模块的引导页 + 左栏种子入口
+{
+  const setupNode = renderComponent('ModuleSetupView', {
+    moduleTitle: '开发需求-模板',
+    onOpenWorkspace: () => {}, onOpenSource: () => {}, onAddModule: () => {}, onClose: () => {},
+  }, 'ModuleSetupView（模板模块引导）')
+  const t = collectText(setupNode).join(' ')
+  check('T58-01 模板模块引导页有三个步骤 + 两个设置按钮 + 添加模块入口',
+    t.includes('开发需求-模板') && t.includes('还没绑定需求表') && t.includes('① 设置项目目录') && t.includes('② 设置需求表链接') && t.includes('添加模块'),
+    t.slice(0, 200))
+  const btns = collectByType(setupNode, 'button').map((b) => collectText(b).join(''))
+  check('T58-02 引导页按钮文字对得上', btns.includes('① 设置项目目录') && btns.includes('② 设置需求表链接'), btns)
+}
 
 // 注册：两条宿主路径都要走通
 //  A) 官方 DeepSeek Harness：没有 desktopWorkbenches → 原生 main 主面板 + sidebar.panellist 左栏入口；
@@ -3142,7 +3219,7 @@ try {
       src.includes('await saveWorkspace(String(ownDir ?? \'\'))') &&
       src.includes('if (Object.keys(modulePatch).length) {')
     const seededFromModule = src.includes("moduleKey ? String(moduleDir ?? '') : (settings.projectDir ?? '')")
-    const passesIdentity = /moduleKey,\s+moduleTitle: table\?\.label \?\? moduleKey,\s+moduleDir: moduleDirNow,/.test(src)
+    const passesIdentity = /moduleKey: state\?\.configured \? moduleKey : '',\s+moduleTitle: table\?\.label \?\? moduleKey,\s+moduleDir: moduleDirNow,/.test(src)
     const settingsViewAccepts = src.includes("moduleKey = '', moduleTitle = '', moduleDir = ''")
     return routesToModule && seededFromModule && passesIdentity && settingsViewAccepts
   })())
@@ -4505,8 +4582,8 @@ console.log('\n[20] t43：WeKnora 知识同步后端')
 
   // T43-01：内置默认模板 B 存在且含关键占位符
   check('T43-01 DEFAULT_WENKORA_SYNC 存在且 enabled=false', DEFAULT_WENKORA_SYNC && DEFAULT_WENKORA_SYNC.enabled === false, DEFAULT_WENKORA_SYNC?.enabled)
-  check('T43-01 默认模板含「详细版 B」关键段', /【开发过程】/.test(DEFAULT_WENKORA_SYNC.template) && /## 六、来源清单/.test(DEFAULT_WENKORA_SYNC.template), DEFAULT_WENKORA_SYNC.template.slice(0, 40))
-  check('T43-01 默认四维标签', Array.isArray(DEFAULT_WENKORA_SYNC.tags) && DEFAULT_WENKORA_SYNC.tags.length === 4 && DEFAULT_WENKORA_SYNC.tags.includes('类型:开发'), DEFAULT_WENKORA_SYNC.tags)
+  check('T43-01 默认模板含「三段式沉淀」关键段', /【开发沉淀】/.test(DEFAULT_WENKORA_SYNC.template) && /## 一、需求概述/.test(DEFAULT_WENKORA_SYNC.template) && /## 二、技术实现/.test(DEFAULT_WENKORA_SYNC.template) && /## 三、经验沉淀/.test(DEFAULT_WENKORA_SYNC.template) && /### 可复用做法/.test(DEFAULT_WENKORA_SYNC.template) && /### 检索关键词/.test(DEFAULT_WENKORA_SYNC.template), DEFAULT_WENKORA_SYNC.template.slice(0, 40))
+  check('T43-01 默认标签为空（沉淀不再带标签）', Array.isArray(DEFAULT_WENKORA_SYNC.tags) && DEFAULT_WENKORA_SYNC.tags.length === 0, DEFAULT_WENKORA_SYNC.tags)
 
   // T43-02：sanitizeWeknoraSync 收敛脏数据
   {
@@ -4752,13 +4829,138 @@ console.log('\n[20] t43：WeKnora 知识同步后端')
   }
 }
 
+/* --------------------- [24] t55：外部接口调用日志（采集 + 脱敏 + 查询 + 保留清理） */
+console.log('\n[24] t55：外部接口调用日志')
+{
+  const wk = await import('../dsh/index.js')
+  const { redactForLog, describeWeKnoraFeature, describeLarkFeature, cleanupOldLogs } = wk
+  const { readdir: rd } = await import('node:fs/promises')
+
+  // T55-01：redactForLog 深度脱敏（key 命中敏感词掩码 + 字符串内 PII 掩码）
+  {
+    const out = redactForLog({
+      apiKey: 'SECRET_KEY_123456',
+      Authorization: 'Bearer abcdefghijklmnop',
+      name: '张三',
+      phone: '13812345678',
+      idcard: '110101199001011234',
+      nested: { token: 'abcdefghijk', note: '联系 13800001111 或 a@b.com' },
+      arr: ['13900002222'],
+    })
+    check('T55-01 apiKey 整体掩码', out.apiKey === 'SECR***56' && !JSON.stringify(out).includes('SECRET_KEY_123456'), out.apiKey)
+    check('T55-01 Authorization 掩码', /^\*\*\*$|^Bear\*\*\*op$/.test(out.Authorization) || out.Authorization.includes('***'), out.Authorization)
+    check('T55-01 普通字段 name 不动', out.name === '张三', out.name)
+    check('T55-01 字符串里手机号/身份证/邮箱被掩码', !out.phone.includes('13812345678') && !out.idcard.includes('199001011234') && !out.nested.note.includes('13800001111') && !out.nested.note.includes('a@b.com'), out.nested.note)
+    check('T55-01 嵌套对象 token 掩码', out.nested.token.includes('***') && !out.nested.token.includes('abcdefghijk'), out.nested.token)
+    check('T55-01 数组内 PII 掩码', !JSON.stringify(out.arr).includes('13900002222'), out.arr)
+    // 超长字符串截断
+    const long = redactForLog('x'.repeat(30000))
+    check('T55-01 超长字符串截断到上限', long.length < 30000 && /…\(\+/.test(long), long.length)
+    // null / 非对象安全
+    check('T55-01 null/标量安全', redactForLog(null) === null && redactForLog(42) === 42, true)
+  }
+
+  // T55-02：describeWeKnoraFeature / describeLarkFeature 功能名推断
+  {
+    check('T55-02 WeKnora 检索接口 → 开工前检索知识库', describeWeKnoraFeature('http://x/api/v1/knowledge-search') === '开工前检索知识库', describeWeKnoraFeature('http://x/knowledge-search'))
+    check('T55-02 WeKnora 写回接口 → 沉淀回写知识库', describeWeKnoraFeature('http://x/knowledge-bases/k/knowledge/manual') === '沉淀回写知识库', describeWeKnoraFeature('http://x/knowledge/manual'))
+    check('T55-02 lark +record-list → 读取飞书表记录', describeLarkFeature(['base', '+record-list']) === '读取飞书表记录', describeLarkFeature(['base', '+record-list']))
+    check('T55-02 lark +record-batch-update → 写回飞书表记录', describeLarkFeature(['base', '+record-batch-update']) === '写回飞书表记录', describeLarkFeature(['base', '+record-batch-update']))
+    check('T55-02 lark docs +fetch → 拉取飞书文档', describeLarkFeature(['docs', '+fetch']) === '拉取飞书文档', describeLarkFeature(['docs', '+fetch']))
+  }
+
+  // T55-03：cleanupOldLogs 按文件名日期清理超期，保留期内不动
+  {
+    const logsDir = join(root, 'logs')
+    await mkdir(logsDir, { recursive: true })
+    await writeFile(join(logsDir, 'external-calls-2020-01-01.jsonl'), '{}\n', 'utf8')
+    const todayStr = (() => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` })()
+    await writeFile(join(logsDir, `external-calls-${todayStr}.jsonl`), '{}\n', 'utf8')
+    const r = await cleanupOldLogs({ root }, 30)
+    const remain = await rd(logsDir).catch(() => [])
+    check('T55-03 超期文件被清理、当天文件保留', r.removed >= 1 && remain.includes(`external-calls-${todayStr}.jsonl`) && !remain.includes('external-calls-2020-01-01.jsonl'), { removed: r.removed, remain })
+  }
+
+  // T55-04：/logs/config 默认 30、可改、非法拒绝
+  {
+    const def = await call('GET', '/logs/config')
+    check('T55-04 默认保留 30 天', def.json?.ok === true && def.json?.retentionDays === 30, def.json?.retentionDays)
+    const set = await call('POST', '/logs/config', { retentionDays: 7 })
+    check('T55-04 改为 7 天', set.json?.ok === true && set.json?.retentionDays === 7, set.json)
+    const bad = await call('POST', '/logs/config', { retentionDays: 0 })
+    check('T55-04 非法天数 400', bad.status === 400, bad.status)
+    await call('POST', '/logs/config', { retentionDays: 30 }) // 复位
+  }
+
+  // T55-05：/logs 查询过滤（target / success / keyword）+ /logs/clear
+  {
+    const todayStr = (() => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` })()
+    const logsDir = join(root, 'logs')
+    await mkdir(logsDir, { recursive: true })
+    const rows = [
+      { id: 'q1', at: new Date().toISOString(), target: 'weknora', inputFrom: '工作台 · 开工前检索知识库', outputTo: 'WeKnora 知识库', endpoint: 'http://x/knowledge-search', request: { query: 'uniqmarker-abc' }, response: { ok: 1 }, success: true, durationMs: 120 },
+      { id: 'q2', at: new Date().toISOString(), target: 'lark', inputFrom: '工作台 · 读取飞书表记录', outputTo: '飞书多维表格（lark-cli）', endpoint: 'lark-cli base +record-list', request: { args: ['uniqmarker-abc'] }, response: 'boom', success: false, durationMs: 30, error: 'ENOENT' },
+    ]
+    await writeFile(join(logsDir, `external-calls-${todayStr}.jsonl`), rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8')
+
+    const all = await call('GET', '/logs?keyword=uniqmarker-abc')
+    check('T55-05 关键词命中 2 条', all.json?.ok === true && all.json?.items?.length === 2, all.json?.items?.length)
+    const onlyWk = await call('GET', '/logs?keyword=uniqmarker-abc&target=weknora')
+    check('T55-05 target=weknora 过滤为 1 条', onlyWk.json?.items?.length === 1 && onlyWk.json.items[0].target === 'weknora', onlyWk.json?.items?.length)
+    const onlyFail = await call('GET', '/logs?keyword=uniqmarker-abc&success=false')
+    check('T55-05 success=false 过滤为失败那条', onlyFail.json?.items?.length === 1 && onlyFail.json.items[0].success === false, onlyFail.json?.items?.length)
+    const none = await call('GET', '/logs?keyword=no-such-keyword-zzz')
+    check('T55-05 无关键词命中 0 条', none.json?.items?.length === 0, none.json?.items?.length)
+    // T55-05b：多选（逗号分隔）——target=weknora,lark 全命中；success=false,true 全命中
+    const bothTargets = await call('GET', '/logs?keyword=uniqmarker-abc&target=weknora,lark')
+    check('T55-05b target 逗号多选命中 2 条', bothTargets.json?.items?.length === 2, bothTargets.json?.items?.length)
+    const bothResults = await call('GET', '/logs?keyword=uniqmarker-abc&success=true,false')
+    check('T55-05b success 逗号多选命中 2 条', bothResults.json?.items?.length === 2, bothResults.json?.items?.length)
+    const oneOfBoth = await call('GET', '/logs?keyword=uniqmarker-abc&target=lark&success=true')
+    check('T55-05b 多选与结果组合为空（lark 只有失败那条）', oneOfBoth.json?.items?.length === 0, oneOfBoth.json?.items?.length)
+
+    const cleared = await call('POST', '/logs/clear', {})
+    check('T55-05 清空返回删除文件数', cleared.json?.ok === true && cleared.json?.removed >= 1, cleared.json)
+    const after = await call('GET', '/logs?keyword=uniqmarker-abc')
+    check('T55-05 清空后查不到', after.json?.items?.length === 0, after.json?.items?.length)
+  }
+
+  // T55-06：真实 /weknora/search 经 fetch 桩触发 → 自动落一条 weknora 调用日志（插桩生效）
+  {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ success: true, data: [{ id: 'k1', content: 'x' }] }) })
+    try {
+      await call('POST', '/weknora/search', { query: 'T55插桩验证' })
+      await new Promise((r) => setTimeout(r, 80)) // 等异步落盘
+      const got = await call('GET', `/logs?target=weknora&keyword=${encodeURIComponent('T55插桩验证')}`)
+      const hit = (got.json?.items ?? [])[0]
+      check('T55-06 /weknora/search 自动记录一条 weknora 日志', Boolean(hit) && hit.target === 'weknora' && hit.success === true && typeof hit.durationMs === 'number', hit)
+      check('T55-06 日志含接口地址与响应摘要', hit && String(hit.endpoint).includes('knowledge-search') && JSON.stringify(hit.response).includes('k1'), hit && { endpoint: hit.endpoint, response: hit.response })
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  }
+
+  // T55-07：LogsView 组件可渲染，含标题/筛选/导出等关键控件（保留天数已移到全局设置）
+  {
+    const node = renderComponent('LogsView', { onClose: () => {} }, 'LogsView（调用日志模块）')
+    const text = collectText(node).join(' ')
+    check('T55-07 日志模块含标题与筛选/导出/清空等控件', text.includes('调用日志') && text.includes('输出方') && text.includes('导出 CSV') && text.includes('清空') && text.includes('设置'), text.slice(0, 160))
+    // 多选胶囊：输出方/结果都可多选（含「全部」+ 具体选项），不再用单选下拉
+    check('T55-07b 输出方/结果改为多选胶囊（含 可多选 文案与 WeKnora/成功 等选项）',
+      text.includes('可多选') && text.includes('WeKnora') && text.includes('成功') && text.includes('失败') && text.includes('全部'), text.slice(0, 200))
+    const selects = collectByType(node, 'select')
+    check('T55-07b 筛选区不再有单选 select 下拉', selects.length === 0, selects.length)
+  }
+}
+
 /* --------------------- [21] t44：WeKnora 知识同步前端（纯函数 + 组件渲染） */
 console.log('\n[21] t44：WeKnora 知识同步前端')
 {
   // T44-01：前端常量与后端 DEFAULT_WENKORA_SYNC 同形（模板 B + 四维标签）
   check('T44-01 前端 DEFAULT_WEKNORA_SYNC 已导出', Boolean(pure.DEFAULT_WEKNORA_SYNC), typeof pure.DEFAULT_WEKNORA_SYNC)
-  check('T44-01 前端默认模板是详细版 B', /【开发过程】/.test(String(pure.DEFAULT_WEKNORA_SYNC?.template)) && /## 六、来源清单/.test(String(pure.DEFAULT_WEKNORA_SYNC?.template)), pure.DEFAULT_WEKNORA_SYNC?.template?.slice(0, 30))
-  check('T44-01 前端默认四维标签', JSON.stringify(pure.DEFAULT_WEKNORA_SYNC?.tags) === JSON.stringify(['项目:{项目名}', '类型:开发', '阶段:完成', '状态:已归档']), pure.DEFAULT_WEKNORA_SYNC?.tags)
+  check('T44-01 前端默认模板是三段式沉淀', /【开发沉淀】/.test(String(pure.DEFAULT_WEKNORA_SYNC?.template)) && /## 三、经验沉淀/.test(String(pure.DEFAULT_WEKNORA_SYNC?.template)) && /### 可复用做法/.test(String(pure.DEFAULT_WEKNORA_SYNC?.template)), pure.DEFAULT_WEKNORA_SYNC?.template?.slice(0, 30))
+  check('T44-01 前端默认标签为空（沉淀不再带标签）', Array.isArray(pure.DEFAULT_WEKNORA_SYNC?.tags) && pure.DEFAULT_WEKNORA_SYNC.tags.length === 0, pure.DEFAULT_WEKNORA_SYNC?.tags)
   check('T44-01 前端 enabled 默认 false', pure.DEFAULT_WEKNORA_SYNC?.enabled === false, pure.DEFAULT_WEKNORA_SYNC?.enabled)
 
   // T44-02：resolveWeknoraSync 三层合并（模块 > 全局 > 内置默认）
@@ -4805,7 +5007,7 @@ console.log('\n[21] t44：WeKnora 知识同步前端')
     const buildDoc = pure.buildKnowledgeDoc
     check('T44-05 buildKnowledgeDoc 已导出', typeof buildDoc === 'function', typeof buildDoc)
     const doc = buildDoc({ title: '登录改造', code: 'R-1', owner: '张三', project: 'demo', status: '已完成', rawRequirement: '支持登录' }, { at: '2026-12-01T10:00:00Z' }, pure.DEFAULT_WEKNORA_TEMPLATE, ['项目:{项目名}', '类型:开发'], null)
-    check('T44-05 正文含渲染后的标题', doc.content.includes('【开发过程】登录改造（R-1）'), doc.content.slice(0, 50))
+    check('T44-05 正文含渲染后的标题', doc.content.includes('【开发沉淀】登录改造（R-1）'), doc.content.slice(0, 50))
     check('T44-05 正文含 front-matter tags 行', doc.content.includes('tags: 项目:demo, 类型:开发'), doc.content.slice(-60))
     check('T44-05 title 带标签前缀', doc.title === '项目:demo 类型:开发 登录改造', doc.title)
     check('T44-05 tags 数组已渲染', JSON.stringify(doc.tags) === JSON.stringify(['项目:demo', '类型:开发']), doc.tags)
@@ -5058,6 +5260,47 @@ console.log('\n[23] t49：WeKnora 前后端缝合集成测试（fetch 桩驱动�
     const searchCall = r.fetchCalls.find((c) => c.url.includes('/weknora/search'))
     check('T-INT-06（D-80）前端 search 请求体带模块工作区 projectDir（后端优先用它）',
       Boolean(searchCall) && searchCall.body?.projectDir === 'D:\\module-workspace-B', { body: searchCall?.body })
+  }
+
+  // T-INT-07：真实 WeKnora 命中字段（knowledge_title / knowledge_description / score）→ 正确取名取摘要，不再「知识 1」
+  {
+    const realHits = [
+      { knowledge_title: '加盟人员基本信息同步（PR-20261123-0029）· 开发过程文档', knowledge_description: '文档记录 syncBasic 开发过程，AES-256-GCM …', matched_content: '## 三、评审结论', score: 0.979 },
+      { knowledge_title: '加盟人员基本信息同步（PR-20261123-0029）· 开发过程文档', knowledge_description: '（同文档另一 chunk）', matched_content: '## 四、测试', score: 0.896 },
+    ]
+    const r = await driveDetailButton({
+      overrides: { 0: null, 1: '' },
+      seedPrefs: { searchBefore: true, syncAfter: false },
+      findLabel: '生成开发指令',
+      reply: () => ({ status: 200, body: { ok: true, results: realHits } }),
+    })
+    const toast = r.toasts.join(' | ')
+    // 2 条命中同标题 → 去重成 1 条；不能是「没检索到」也不能是 2 条
+    check('T-INT-07 真实字段命中 → 按 knowledge_title 去重成 1 条（不再按 title 兜底成「知识 1」）',
+      /已检索到 1 条/.test(toast), { toasts: r.toasts })
+  }
+
+  // T-INT-08：buildKnowledgeSearchLines 纯函数 —— 字段映射 / 去重 / 相关度 / 上限 5 条
+  {
+    const f = pure.buildKnowledgeSearchLines
+    check('T-INT-08 buildKnowledgeSearchLines 已导出', typeof f === 'function', typeof f)
+    const lines = f([
+      { knowledge_title: 'A 文档', knowledge_description: '摘要A', score: 0.91 },
+      { knowledge_title: 'A 文档', knowledge_description: '重复 chunk', score: 0.88 },
+      { knowledge_title: 'B 文档', matched_content: '片段B', score: 0.77 },
+      { title: 'C 兼容旧字段', snippet: '旧摘要' },
+      {},
+    ])
+    check('T-INT-08 用 knowledge_title 取名、knowledge_description 取摘要、带相关度',
+      lines[0].includes('A 文档') && lines[0].includes('摘要A') && lines[0].includes('相关度 0.91'), lines[0])
+    check('T-INT-08 同标题去重（A 文档只出现一次）→ 共 4 条（A/B/C/无标题兜底）',
+      lines.length === 4 && lines.filter((l) => l.includes('A 文档')).length === 1, { count: lines.length, lines })
+    check('T-INT-08 无 knowledge_title 但有 title 时回退 title',
+      lines.some((l) => l.includes('C 兼容旧字段')), lines)
+    check('T-INT-08 完全无标题时兜底「知识 N」',
+      lines.some((l) => l.includes('知识 4')), lines)
+    const many = f(Array.from({ length: 9 }, (_, i) => ({ knowledge_title: `D${i}`, knowledge_description: 'x' })))
+    check('T-INT-08 上限 5 条', many.length === 5, many.length)
   }
 
   /* --------- [24] t53：WeKnora 标签推理（inferWeknoraTags 后端 + 前端标签可编辑） --------- */

@@ -127,9 +127,35 @@ function shellWrapper(command) {
 
 /** 跑 lark-cli：直接跑真身失败（例如找不到 node）时，自动退回包装脚本再试一次。 */
 async function runLark(wrapper, args) {
+  const startedAt = Date.now()
   const first = await runCommand(wrapper.file, [...wrapper.args, ...args])
-  if (first.ok || !wrapper.fallback || first.code !== -1) return first
-  return runCommand(wrapper.fallback.file, [...wrapper.fallback.args, ...args])
+  const result = (first.ok || !wrapper.fallback || first.code !== -1)
+    ? first
+    : await runCommand(wrapper.fallback.file, [...wrapper.fallback.args, ...args])
+  try {
+    const list = Array.isArray(args) ? args : []
+    const feature = describeLarkFeature(list)
+    let payload = null
+    const jsonIndex = list.indexOf('--json')
+    if (jsonIndex >= 0 && jsonIndex + 1 < list.length) payload = parseMaybeJson(list[jsonIndex + 1])
+    logExternal({
+      target: 'lark',
+      inputFrom: `工作台 · ${feature}`,
+      outputTo: '飞书多维表格（lark-cli）',
+      feature,
+      endpoint: `lark-cli ${list.join(' ')}`,
+      method: list.includes('docs') ? 'docs' : 'cli',
+      request: redactForLog(payload ?? { args: list }),
+      responseStatus: Number.isInteger(result?.code) ? result.code : 0,
+      response: redactForLog(parseMaybeJson(String(result?.stdout ?? ''))),
+      success: Boolean(result?.ok),
+      durationMs: Date.now() - startedAt,
+      error: result?.ok ? undefined : String(result?.stderr ?? '调用失败'),
+    })
+  } catch {
+    /* 记录日志失败不影响调用 */
+  }
+  return result
 }
 
 /**
@@ -225,6 +251,8 @@ const DEFAULT_SETTINGS = {
   larkCli: '',
   // 全局默认：新建流水线是否用 AgentTeams 团队执行（'true' / ''）。每条流水线仍可单独覆盖。
   flowTeamMode: '',
+  // 外部接口调用日志保留天数（全局）。默认 30 天；按天分文件，超期自动清理。
+  logRetentionDays: '30',
   updatedAt: '',
 }
 
@@ -256,6 +284,138 @@ async function writeSettings(config, patch) {
   return next
 }
 
+/* --------------------------------------- 外部接口调用日志（WeKnora / 飞书 lark-cli） */
+
+// 单个文本字段保留上限（「尽量完整存」但仍防日志膨胀）。
+const EXT_LOG_MAX_TEXT = 20000
+// 当前插件实例 config（apply 时注入），供 weknoraFetch / runLark 落日志用。
+let ACTIVE_LOG_CONFIG = null
+
+function localDateStr(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+function logsDir(config) {
+  return join(config.root, 'logs')
+}
+function logFileName(dateStr) {
+  return `external-calls-${dateStr}.jsonl`
+}
+function logFileFor(config, dateStr) {
+  return join(logsDir(config), logFileName(dateStr))
+}
+
+const SENSITIVE_KEY_RE = /(api[-_]?key|authorization|token|secret|password|passwd|credential|cookie|session[-_]?id)/i
+const IDCARD_RE = /\b\d{17}[\dXx]\b/g
+const PHONE_RE = /\b1[3-9]\d{9}\b/g
+const BANKCARD_RE = /\b\d{16,19}\b/g
+const EMAIL_RE = /([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g
+
+function maskSecretValue(v) {
+  const s = String(v ?? '')
+  if (!s) return s
+  if (s.length <= 8) return '***'
+  return `${s.slice(0, 4)}***${s.slice(-2)}`
+}
+
+/** 深度脱敏 + 截断：key 命中敏感词整体掩码；字符串里手机号/身份证/银行卡/邮箱掩码。 */
+export function redactForLog(value, depth = 0) {
+  if (value === null || value === undefined) return value
+  if (depth > 6) return '…'
+  if (typeof value === 'string') {
+    const s = value
+      .replace(IDCARD_RE, (m) => `${m.slice(0, 4)}**********${m.slice(-2)}`)
+      .replace(PHONE_RE, (m) => `${m.slice(0, 3)}****${m.slice(-4)}`)
+      .replace(BANKCARD_RE, (m) => `${m.slice(0, 4)}********${m.slice(-4)}`)
+      .replace(EMAIL_RE, (_m, a, b) => `${a}***${b}`)
+    return s.length > EXT_LOG_MAX_TEXT ? `${s.slice(0, EXT_LOG_MAX_TEXT)}…(+${s.length - EXT_LOG_MAX_TEXT})` : s
+  }
+  if (Array.isArray(value)) return value.slice(0, 200).map((v) => redactForLog(v, depth + 1))
+  if (typeof value === 'object') {
+    const out = {}
+    let count = 0
+    for (const [k, v] of Object.entries(value)) {
+      if (count++ >= 200) { out['…'] = '（字段过多已截断）'; break }
+      out[k] = SENSITIVE_KEY_RE.test(k) ? maskSecretValue(v) : redactForLog(v, depth + 1)
+    }
+    return out
+  }
+  return value
+}
+
+function parseMaybeJson(text) {
+  if (typeof text !== 'string') return text
+  const t = text.trim()
+  if (!t) return ''
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+    try { return JSON.parse(t) } catch { return text }
+  }
+  return text
+}
+
+async function appendExternalLog(entry) {
+  const config = ACTIVE_LOG_CONFIG
+  if (!config?.root) return
+  try {
+    await mkdir(logsDir(config), { recursive: true })
+    await appendFile(logFileFor(config, localDateStr()), `${JSON.stringify(entry)}\n`, 'utf8')
+  } catch {
+    /* 日志失败绝不阻塞业务 */
+  }
+}
+
+/** 记录一次外部调用（异步落盘、best-effort）。 */
+export function logExternal(fields) {
+  const entry = {
+    id: `log-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    at: new Date().toISOString(),
+    ...fields,
+  }
+  void appendExternalLog(entry)
+  return entry
+}
+
+/** 输入方功能名：从 WeKnora URL 推断。 */
+export function describeWeKnoraFeature(url) {
+  const u = String(url || '')
+  if (u.includes('/knowledge-search')) return '开工前检索知识库'
+  if (u.includes('/knowledge/manual')) return '沉淀回写知识库'
+  if (u.includes('/infer-tags')) return '标签推理'
+  return 'WeKnora 调用'
+}
+
+/** 输入方功能名：从 lark-cli 参数推断。 */
+export function describeLarkFeature(args) {
+  const a = Array.isArray(args) ? args : []
+  const joined = a.join(' ')
+  if (joined.includes('+record-batch-update')) return '写回飞书表记录'
+  if (joined.includes('+record-list')) return '读取飞书表记录'
+  if (joined.includes('+field-list')) return '读取飞书表字段'
+  if (joined.includes('+table-list')) return '读取飞书表清单'
+  if (a.includes('docs') && joined.includes('+fetch')) return '拉取飞书文档'
+  return '飞书 lark-cli 调用'
+}
+
+/** 清理超过 retentionDays 天的日志文件（按文件名日期判断）。 */
+export async function cleanupOldLogs(config, retentionDays) {
+  const days = Number(retentionDays)
+  if (!config?.root || !Number.isFinite(days) || days <= 0) return { removed: 0 }
+  const dir = logsDir(config)
+  let names = []
+  try { names = await readdir(dir) } catch { return { removed: 0 } }
+  const cutoff = Date.now() - days * 86400000
+  let removed = 0
+  for (const name of names) {
+    const m = /^external-calls-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name)
+    if (!m) continue
+    const t = Date.parse(`${m[1]}T00:00:00`)
+    if (Number.isFinite(t) && t < cutoff) {
+      try { await rm(join(dir, name), { force: true }); removed += 1 } catch { /* ignore */ }
+    }
+  }
+  return { removed }
+}
+
 /* --------------------------------------------------- 清单/看板的视图配置 */
 
 const DEFAULT_VIEW = {
@@ -283,8 +443,28 @@ const DEFAULT_VIEW = {
   weknoraSync: null,
 }
 
-/** 侧边栏宽度：只收 120~380 之间的整数，别的当默认值。 */
-function clampRailWidth(value) {
+/**
+ * 新装工作台自带的种子模块：一个「开发需求-模板」。
+ * 目的是「新用户第一次装插件」时左栏不是空的 —— 没有它时，用户既没有模块可点，
+ * 「添加模块」里的模板也因为没有认到飞书表而全部禁用，等于什么都不能做。
+ * 它本身不带表：「项目目录 / 需求表链接 / 字段映射」等都要用户自己填（模块设置里配）。
+ * 用户配好 source 之后它就是一个正常的需求模块；也可以在「添加模块 → 按模板新增」里再开更多。
+ */
+const SEED_MODULE = {
+  key: 'seed-requirement',
+  tableKey: 'seed-requirement',
+  title: '开发需求-模板',
+  view: 'list',
+  template: 'requirement',
+  seed: true,
+}
+
+/** 首次读取（没有 view.json / 没有 modules 字段）时给的模块列表。 */
+function seedModules() {
+  return [sanitizeModule(SEED_MODULE) ?? { ...SEED_MODULE }]
+}
+
+/** 侧边栏宽度：只收 120~380 之间的整数，别的当默认值。 */function clampRailWidth(value) {
   const number = Number(value)
   if (!Number.isFinite(number) || number <= 0) return DEFAULT_VIEW.railWidth
   return Math.min(380, Math.max(120, Math.round(number)))
@@ -325,6 +505,8 @@ function sanitizeModule(item, index) {
   // 模板 id 只是标签，认不出就丢掉，不影响模块本身。
   const template = typeof item.template === 'string' ? item.template.trim() : ''
   if (/^[a-z][a-z0-9-]{0,31}$/.test(template)) out.template = template
+  // 种子模块标记：新装工作台自带的那一个「开发需求-模板」（白名单——不加会被 writeView 静默丢掉）。
+  if (item.seed === true) out.seed = true
   if (typeof item.projectDir === 'string' && item.projectDir.trim()) out.projectDir = item.projectDir.trim()
   // 模块级开发指令模板（需求1）：≤8000 字，空/缺省 = 用默认指令。
   // 注意：这是白名单过滤器，不加这一行 writeView 会把模板字段静默丢掉。
@@ -484,7 +666,9 @@ async function readView(config) {
     return {
       ...DEFAULT_VIEW,
       ...source,
-      modules: Array.isArray(source.modules) ? source.modules.map(sanitizeModule).filter(Boolean) : [],
+      // 没有 modules 字段 = 从没配置过模块（新装 / 老版本）→ 给一个种子模块，别让左栏空着。
+      // 注意：modules 是 [] 属于「用户主动删空」，不再回退成默认（删了就删了）。
+      modules: Array.isArray(source.modules) ? source.modules.map(sanitizeModule).filter(Boolean) : seedModules(),
       tables,
       filters: Array.isArray(source.filters)
         ? source.filters
@@ -506,7 +690,7 @@ async function readView(config) {
       weknoraSync: sanitizeWeknoraSync(source.weknoraSync),
     }
   } catch {
-    return { ...DEFAULT_VIEW, modules: [], tables: {}, filters: [], listFields: [], cardFields: [], moduleOrder: [], hiddenModules: [], collapsedModules: [] }
+    return { ...DEFAULT_VIEW, modules: seedModules(), tables: {}, filters: [], listFields: [], cardFields: [], moduleOrder: [], hiddenModules: [], collapsedModules: [] }
   }
 }
 
@@ -597,37 +781,56 @@ async function loadSinoConfig(projectDir) {
  */
 export const DEFAULT_WENKORA_SYNC = {
   enabled: false,
-  template: `# 【开发过程】{需求标题}（{需求编号}）
+  template: `# 【开发沉淀】{需求标题}（{需求编号}）
 
-> 项目：{项目名} ｜ 需求编号：{需求编号} ｜ 负责人：{负责人}
-> 流程类型：{流程类型} ｜ 需求类型：{需求类型} ｜ 优先级：{优先级}
-> 生成时间：{时间} ｜ 来源：工作台开发过程记录
+> 项目：{项目名} ｜ 模块：{模块名} ｜ 负责人：{负责人}
+> 需求类型：{需求类型} ｜ 优先级：{优先级} ｜ 流程类型：{流程类型}
+> 当前状态：{状态} ｜ 沉淀时间：{时间}
 
 ## 一、需求概述
+
+### 背景与问题
 {原始需求}
 
-### 目标
-{目标}
+### 目标与验收标准
+- 目标：{目标}
+- 验收：{测试结论}
 
-### 非目标
+### 非目标（本期不做）
 {非目标}
 
-## 二、详细设计要点
+## 二、技术实现
+
+### 方案与选型
 {详细设计}
 
-## 三、评审结论
-{评审结论}
+### 改动范围（接口 / 表 / 字段 / 文件）
+- 需求编号：{需求编号}
+- 设计文档：{设计文档}
 
-## 四、测试与验证
-{测试结论}
-
-## 五、影响面与回滚
+### 影响面与回滚
 {影响面}
 
-## 六、来源清单
-- [需求] {需求编号} · {需求标题}
-- [设计] {设计文档}`,
-  tags: ['项目:{项目名}', '类型:开发', '阶段:完成', '状态:已归档'],
+### 评审结论
+{评审结论}
+
+## 三、经验沉淀
+
+### 适用场景
+（什么类型的需求可以直接复用本条经验）
+
+### 可复用做法
+（2~5 条可迁移到其他需求的具体做法，写结论不写过程）
+
+### 踩坑与规避
+（遇到的问题 → 原因 → 解决方式）
+
+### 注意事项与边界
+（什么情况下不适用、有什么前置条件）
+
+### 检索关键词
+{项目名}、{需求类型}、{需求标题}`,
+  tags: [],
 }
 
 /** 把一段同步配置（可能是脏数据）收敛成 {enabled, template, tags} 的干净形态。 */
@@ -688,7 +891,33 @@ export function weknoraTagsToFrontMatter(tags) {
  * 返回 { ok, status, json, text, error }。响应体统一用 text() 再 JSON.parse（兼容测试里的 fetch 桩）。
  * 超时用 AbortSignal.timeout（Node 16.20 已支持）。
  */
-async function weknoraFetch(urlString, { method = 'GET', headers = {}, body = null, timeoutMs = 15000 } = {}) {
+async function weknoraFetch(urlString, options = {}) {
+  const startedAt = Date.now()
+  const result = await weknoraFetchCore(urlString, options)
+  try {
+    const status = Number(result?.status ?? 0)
+    const success = Boolean(result?.ok) && status >= 200 && status < 300
+    logExternal({
+      target: 'weknora',
+      inputFrom: `工作台 · ${describeWeKnoraFeature(urlString)}`,
+      outputTo: 'WeKnora 知识库',
+      feature: describeWeKnoraFeature(urlString),
+      endpoint: String(urlString ?? ''),
+      method: String(options?.method ?? 'GET'),
+      request: redactForLog(parseMaybeJson(options?.body ?? '')),
+      responseStatus: status,
+      response: redactForLog(parseMaybeJson(result?.text ?? '')),
+      success,
+      durationMs: Date.now() - startedAt,
+      error: success ? undefined : String(result?.error ?? (status ? `HTTP ${status}` : '调用失败')),
+    })
+  } catch {
+    /* 记录日志失败不影响调用 */
+  }
+  return result
+}
+
+async function weknoraFetchCore(urlString, { method = 'GET', headers = {}, body = null, timeoutMs = 15000 } = {}) {
   const payloadText = body === null || body === undefined ? '' : (typeof body === 'string' ? body : JSON.stringify(body))
   const finalHeaders = { accept: 'application/json', ...headers }
   if (payloadText) finalHeaders['content-type'] = finalHeaders['content-type'] ?? 'application/json'
@@ -3646,11 +3875,21 @@ export async function buildWeknoraDocFromChange(ctx, settings, body) {
   if (!title && !changeText) return { ok: false, error: '缺少需求标题与变更文档，无法生成沉淀内容' }
   const system =
     '你是资深研发知识管理助手。根据「需求信息」与「OpenSpec 开发过程文档（proposal/design/tasks/spec）」' +
-    '整理成一份可归档到知识库的开发过程沉淀文档。要求：' +
+    '整理成一份可归档到知识库、便于后续类似需求检索复用的开发沉淀文档。要求：' +
     '1) 只输出 Markdown 正文，不要代码围栏、不要解释；' +
-    '2) 结构固定为六段：## 一、需求概述 / ## 二、详细设计要点 / ## 三、评审结论 / ## 四、测试与验证 / ## 五、影响面与回滚 / ## 六、来源清单；' +
-    '3) 内容必须来自给定的需求信息与过程文档，不要编造；文档里没有的信息写「（过程文档未记录）」；' +
-    '4) 语言精炼、面向后续检索复用，关键接口/字段/表/结论要保留。'
+    '2) 结构固定为三段：## 一、需求概述 / ## 二、技术实现 / ## 三、经验沉淀；' +
+    '3) 「一、需求概述」写：### 背景与问题 / ### 目标与验收标准 / ### 非目标（本期不做）；' +
+    '4) 「二、技术实现」写：### 方案与选型 / ### 改动范围（接口 / 表 / 字段 / 文件）/ ### 影响面与回滚 / ### 评审结论；' +
+    '5) 「三、经验沉淀」**必须写全以下五小节且内容要具体可复用**：' +
+    '### 适用场景（什么类型的需求可直接复用本条经验）/ ' +
+    '### 可复用做法（2~5 条可迁移到其他需求的具体做法，结论导向，写明涉及的表名/接口名/字段名/技术点）/ ' +
+    '### 踩坑与规避（问题 → 原因 → 解决方式）/ ' +
+    '### 注意事项与边界（什么情况下不适用、前置条件）/ ' +
+    '### 检索关键词（3~8 个便于后续检索的技术关键词，用顿号分隔）' +
+    '；' +
+    '6) 内容必须来自给定的需求信息与过程文档，不要编造；过程文档未记录的信息写「（过程文档未记录）」，' +
+    '但「经验沉淀」段应基于已有信息做提炼归纳（例如从 design 的取舍、tasks 的执行、影响面推断可复用做法与踩坑），不要整段留空；' +
+    '7) 语言精炼、面向后续检索复用；每条做法/坑点用 1~3 句话，直击结论，不复述讨论过程。'
   const reqLines = [
     `需求标题：${title || '（未提供）'}`,
     `需求编号：${String(req.code ?? '') || '（未提供）'}`,
@@ -3887,6 +4126,18 @@ function readBody(req) {
 }
 
 export function apply(ctx, config) {
+  // 外部调用日志的写入目标（weknoraFetch / runLark 插桩读取）。best-effort，失败不影响业务。
+  ACTIVE_LOG_CONFIG = config
+  void (async () => {
+    try {
+      const settings = await readSettings(config)
+      const retention = Number(settings.logRetentionDays) > 0 ? Number(settings.logRetentionDays) : 30
+      await cleanupOldLogs(config, retention)
+    } catch {
+      /* 清理失败忽略 */
+    }
+  })()
+
   const handler = async (req, res) => {
     let url
     try {
@@ -4179,6 +4430,100 @@ export function apply(ctx, config) {
         }
         await appendRun(config, { type: 'update', id, at: new Date().toISOString(), status, note: String(body?.note ?? '') })
         return sendJson(res, 200, { ok: true, items: await readRuns(config) })
+      }
+
+      // 外部接口调用日志（WeKnora / 飞书 lark-cli）：按天分文件读取 + 过滤。
+      // query: from,to(YYYY-MM-DD 含), target(weknora|lark，可逗号多选), success(true|false，可逗号多选), keyword, limit(<=2000)
+      if (route === '/logs' && req.method === 'GET') {
+        const settings = await readSettings(config)
+        const retention = Number(settings.logRetentionDays) > 0 ? Number(settings.logRetentionDays) : 30
+        const targetParam = String(url.searchParams.get('target') ?? '').trim()
+        const targets = targetParam ? targetParam.split(',').map((s) => s.trim()).filter(Boolean) : []
+        const successParam = String(url.searchParams.get('success') ?? '').trim()
+        const successTokens = successParam ? successParam.split(',').map((s) => s.trim()).filter(Boolean) : []
+        const keyword = String(url.searchParams.get('keyword') ?? '').trim().toLowerCase()
+        const fromParam = String(url.searchParams.get('from') ?? '').trim()
+        const toParam = String(url.searchParams.get('to') ?? '').trim()
+        const limit = Math.min(2000, Math.max(1, Number(url.searchParams.get('limit')) || 500))
+        const today = localDateStr()
+        let names = []
+        try { names = await readdir(logsDir(config)) } catch { names = [] }
+        const dates = []
+        for (const name of names) {
+          const m = /^external-calls-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name)
+          if (!m) continue
+          const d = m[1]
+          if (fromParam && d < fromParam) continue
+          if (toParam && d > toParam) continue
+          dates.push(d)
+        }
+        dates.sort() // 升序，尾部最新
+        const rows = []
+        // 从最新日期倒着读，够 limit 就停（性能友好）
+        for (let i = dates.length - 1; i >= 0 && rows.length < limit; i--) {
+          const file = logFileFor(config, dates[i])
+          let text = ''
+          try { text = await readFile(file, 'utf8') } catch { continue }
+          const dayRows = []
+          for (const line of text.split('\n')) {
+            const s = line.trim()
+            if (!s) continue
+            let obj
+            try { obj = JSON.parse(s) } catch { continue }
+            if (targets.length && !targets.includes(String(obj.target))) continue
+            if (successTokens.length && !successTokens.includes(String(obj.success))) continue
+            if (keyword) {
+              const hay = `${obj.inputFrom ?? ''} ${obj.outputTo ?? ''} ${obj.endpoint ?? ''} ${obj.feature ?? ''} ${typeof obj.request === 'string' ? obj.request : JSON.stringify(obj.request ?? '')} ${typeof obj.response === 'string' ? obj.response : JSON.stringify(obj.response ?? '')}`.toLowerCase()
+              if (!hay.includes(keyword)) continue
+            }
+            dayRows.push(obj)
+          }
+          dayRows.reverse() // 当天内新的在前
+          for (const r of dayRows) {
+            if (rows.length >= limit) break
+            rows.push(r)
+          }
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          items: rows,
+          count: rows.length,
+          retentionDays: retention,
+          files: dates.map((d) => logFileName(d)),
+          today,
+        })
+      }
+
+      if (route === '/logs/clear' && req.method === 'POST') {
+        const body = await readBody(req)
+        const days = Array.isArray(body?.dates) ? body.dates.map(String) : null
+        let names = []
+        try { names = await readdir(logsDir(config)) } catch { names = [] }
+        let removed = 0
+        for (const name of names) {
+          const m = /^external-calls-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name)
+          if (!m) continue
+          if (days && days.length && !days.includes(m[1])) continue
+          try { await rm(join(logsDir(config), name), { force: true }); removed += 1 } catch { /* ignore */ }
+        }
+        return sendJson(res, 200, { ok: true, removed })
+      }
+
+      if (route === '/logs/config' && req.method === 'GET') {
+        const settings = await readSettings(config)
+        const retention = Number(settings.logRetentionDays) > 0 ? Number(settings.logRetentionDays) : 30
+        return sendJson(res, 200, { ok: true, retentionDays: retention })
+      }
+
+      if (route === '/logs/config' && req.method === 'POST') {
+        const body = await readBody(req)
+        const days = Number(body?.retentionDays)
+        if (!Number.isFinite(days) || days < 1 || days > 3650) {
+          return sendJson(res, 400, { error: '保留天数必须是 1~3650 的整数' })
+        }
+        await writeSettings(config, { logRetentionDays: String(Math.round(days)) })
+        await cleanupOldLogs(config, days)
+        return sendJson(res, 200, { ok: true, retentionDays: Math.round(days) })
       }
 
       if (route === '/view' && req.method === 'GET') {
